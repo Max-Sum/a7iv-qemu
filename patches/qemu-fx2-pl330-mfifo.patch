@@ -1,10 +1,17 @@
-PL330 MFIFO improvements ported from AlphaPrism-dev/emulators PR #8 (qemu-fx2):
+PL330 MFIFO improvements ported from AlphaPrism-dev/emulators PR #8 (qemu-fx2),
+with TRM-accurate MFIFO invalidation on non-contiguous register updates:
 - Per-channel MFIFO extraction (prevents one channel's load-ahead bytes from
   blocking another channel's stores and tripping LOCKUP_ERR).
 - O(1) per-tag byte count (tag_cnt[256], rebuilt on vmstate post_load) +
   head fast-path in pl330_fifo_get + wrap check in pl330_fifo_push.
-- DMAWMB flushes surplus load-ahead bytes in MFIFO for Sony's dma330.ko
-  stream-copy programs.
+- Fix pl330_fifo_tagged_remove loop bound (save s->num before decrementing).
+- ARM CoreLink DMA-330 TRM ("Updating DMA channel control registers during a
+  DMA cycle"): updating DAR (DMAMOV DAR / DMAADDH / DMAADNH) or non-contiguous
+  CCR fields (src_inc, dst_inc, endian_swap_size, or dst_burst_size when
+  dst_inc == 0) waits for active channel AXI transactions to complete and
+  deletes the channel's old MFIFO entry. This faithfully models Sony dma330.ko's
+  segment epilogue (`DMAWMB; DMAMOV CCR, 0x00bc02f1` flipping dst_inc 1->0)
+  while keeping DMAWMB strictly write-barrier-only per the TRM.
 - Integrates cleanly with upstream-a6700's a6700_pl330_fifo_drop_tag and
   pl330_fifo_has_tag.
 
@@ -180,32 +187,80 @@ PL330 MFIFO improvements ported from AlphaPrism-dev/emulators PR #8 (qemu-fx2):
  }
  
  /* Read-Write Queue implementation
-@@ -1075,13 +1113,21 @@
- static void pl330_dmawmb(PL330Chan *ch, uint8_t opcode,
-                          uint8_t *args, int len)
- {
--    if (pl330_queue_find_insn(&ch->parent->write_queue, ch->tag, false)) {
+@@ -631,7 +669,45 @@
+  *   ARGS - array of 8-bit arguments
+  *   LEN - number of elements in ARGS array
+  */
++
++/*
++ * ARM CoreLink DMA-330 TRM ("Updating DMA channel control registers during a
++ * DMA cycle"): updating DAR or CCR fields that make the destination stream
++ * non-contiguous (src_inc, dst_inc, endian_swap_size, or dst_burst_size when
++ * dst_inc == 0) causes the DMAC to wait for active AXI transactions on this
++ * channel to complete, then delete the old MFIFO entry (making any remaining
++ * data associated with that entry inaccessible).
++ */
++static bool pl330_flush_mfifo_for_update(PL330Chan *ch)
++{
 +    PL330State *s = ch->parent;
 +
-+    /*
-+     * Sony's dma330.ko stream-copy programs load whole bursts but store the
-+     * exact byte count, so each segment (ended by DMAWMB) leaves surplus bytes
-+     * in the MFIFO. Let pending reads land, then drop this channel's MFIFO data.
-+     */
-+    if (pl330_queue_find_insn(&s->write_queue, ch->tag, false) ||
-+        pl330_queue_find_insn(&s->read_queue, ch->tag, false)) {
-         ch->state = pl330_chan_at_barrier;
-         ch->stall = 1;
-         return;
--    } else {
--        ch->state = pl330_chan_executing;
-     }
-+    pl330_fifo_tagged_remove(&s->fifo, ch->tag);
-+    ch->state = pl330_chan_executing;
- }
++    if (pl330_queue_find_insn(&s->read_queue, ch->tag, false) ||
++        pl330_queue_find_insn(&s->write_queue, ch->tag, false)) {
++        ch->stall = 1;
++        return true;
++    }
++    if (pl330_fifo_has_tag(&s->fifo, ch->tag)) {
++        pl330_fifo_tagged_remove(&s->fifo, ch->tag);
++    }
++    return false;
++}
++
++static bool pl330_ccr_breaks_mfifo(uint32_t old_ccr, uint32_t new_ccr)
++{
++    /* src_inc (bit 0), dst_inc (bit 14), endian_swap_size (bits 30:28) */
++    const uint32_t non_contig_mask = (1u << 0) | (1u << 14) | (7u << 28);
  
- /* NULL terminated array of the instruction descriptions. */
-@@ -1231,8 +1277,19 @@
++    if ((old_ccr ^ new_ccr) & non_contig_mask) {
++        return true;
++    }
++    /* dst_burst_size (bits 17:15) when dst_inc == 0 */
++    if (!(new_ccr & (1u << 14)) && ((old_ccr ^ new_ccr) & (7u << 15))) {
++        return true;
++    }
++    return false;
++}
++
+ static void pl330_dmaadxh(PL330Chan *ch, uint8_t *args, bool ra, bool neg)
+ {
+     uint32_t im = (args[1] << 8) | args[0];
+@@ -644,6 +720,9 @@
+         return;
+     }
+     if (ra) {
++        if (pl330_flush_mfifo_for_update(ch)) {
++            return;
++        }
+         ch->dst += im;
+     } else {
+         ch->src += im;
+@@ -870,9 +949,16 @@
+         ch->src = im;
+         break;
+     case 1:
++        if (pl330_ccr_breaks_mfifo(ch->control, im) &&
++            pl330_flush_mfifo_for_update(ch)) {
++            return;
++        }
+         ch->control = im;
+         break;
+     case 2:
++        if (pl330_flush_mfifo_for_update(ch)) {
++            return;
++        }
+         ch->dst = im;
+         break;
+     default:
+@@ -1231,8 +1317,19 @@
          }
      }
  
