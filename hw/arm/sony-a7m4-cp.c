@@ -16,6 +16,7 @@
 
 /* ---- CP GPIO keys, TPU, ADC, and FocalTech I2C touch state ---- */
 #define A7M4_CP_KEYS_RESET_HIGH "7.18,7.20,11.20,17.9,17.10,17.11,17.12,17.18"
+static bool a7m4_cp_machine;
 static bool a7m4_cp_keys;
 static DeviceState *a7m4_cp_keys_gpio;
 static CpRegs *a7m4_cp_tpu;
@@ -24,6 +25,11 @@ static int a7m4_cp_touch_int = -1;
 static qemu_irq a7m4_cp_touch_irq;
 static uint16_t a7m4_cp_adc_val[2][12];
 static bool a7m4_cp_adc_inited;
+
+static bool a7m4_cp_adc_oneshot(void)
+{
+    return a7m4_cp_machine;
+}
 
 static uint16_t a7m4_cp_adc_level_get(unsigned u, unsigned p)
 {
@@ -679,10 +685,252 @@ static const char *a7m4_cp_keys_reset_high(void)
     return a7m4_cp_keys ? A7M4_CP_KEYS_RESET_HIGH : "";
 }
 
+#define A7M4_VFXMIX_NUM        3
+#define A7M4_VFXMIX_BASE0      0xF5540000ULL
+#define A7M4_VFXMIX_STRIDE     0x10000ULL
+#define A7M4_VFXMIX_SIZE       0x2000ULL
+#define A7M4_VFXMIX_DONE_INT0  0x76
+#define A7M4_VFXMIX_SYNC_INT0  0xEF
+#define A7M4_VFXMIX_MTG_OFF0   0x940
+#define A7M4_VFXMIX_XFER_NS    10000LL
+
+typedef struct A7m4VfxmixUnit {
+    unsigned ch;
+    hwaddr mtg_off;
+    MemoryRegion mr;
+    uint32_t regs[A7M4_VFXMIX_SIZE >> 2];
+    uint32_t intst;
+    bool r0_active;
+    bool r1_active;
+    bool w0_active;
+    uint32_t *pipe_r;
+    qemu_irq done_irq;
+    qemu_irq sync_irq;
+    QEMUTimer *done_timer;
+    QEMUTimer *sync_timer;
+    QEMUTimer *lower_timer;
+    int64_t next_ns;
+    uint32_t last_period_ns;
+    uint32_t sync_ticks;
+    uint32_t xfers;
+} A7m4VfxmixUnit;
+
+static A7m4VfxmixUnit a7m4_vfxmix[A7M4_VFXMIX_NUM];
+static bool a7m4_vfxmix_inited;
+
+static uint32_t a7m4_vfxmix_period_ns(uint32_t reg)
+{
+    uint64_t clocks = (uint64_t)(reg & 0x3FFFFFu) + 1;
+    uint32_t ns = muldiv64(clocks, NANOSECONDS_PER_SECOND, CP_MTG_CLK_HZ);
+
+    return ns < 1000 ? 1000 : ns;
+}
+
+static void a7m4_vfxmix_update_irq(A7m4VfxmixUnit *u)
+{
+    qemu_set_irq(u->done_irq, (u->intst & u->regs[0x08 >> 2]) != 0);
+}
+
+static void a7m4_vfxmix_done_fire(void *opaque)
+{
+    A7m4VfxmixUnit *u = opaque;
+
+    if (u->r0_active) {
+        u->regs[0x200 >> 2] &= ~1u;
+        u->regs[0x204 >> 2] &= ~BIT(31);
+        u->r0_active = false;
+        u->intst |= BIT(0);
+    }
+    if (u->r1_active) {
+        u->regs[0x280 >> 2] &= ~1u;
+        u->regs[0x284 >> 2] &= ~BIT(31);
+        u->r1_active = false;
+        u->intst |= BIT(4);
+    }
+    if (u->w0_active) {
+        u->regs[0x380 >> 2] &= ~1u;
+        u->regs[0x384 >> 2] &= ~BIT(31);
+        u->w0_active = false;
+        u->intst |= BIT(12);
+    }
+    u->xfers++;
+    if (u->xfers <= 8 || u->xfers % 100 == 0) {
+        error_printf("a7m4-vfxmix%u: xfer %u done intst=0x%08x inten=0x%08x -> INTID 0x%x\n",
+                     u->ch, u->xfers, u->intst, u->regs[0x08 >> 2],
+                     A7M4_VFXMIX_DONE_INT0 + u->ch);
+    }
+    a7m4_vfxmix_update_irq(u);
+}
+
+static uint64_t a7m4_vfxmix_read(void *opaque, hwaddr off, unsigned size)
+{
+    A7m4VfxmixUnit *u = opaque;
+    hwaddr word = off & ~3ULL;
+    uint32_t v;
+
+    if (word >= A7M4_VFXMIX_SIZE) {
+        return 0;
+    }
+    v = (word == 0) ? u->intst : u->regs[word >> 2];
+    return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+}
+
+static void a7m4_vfxmix_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    A7m4VfxmixUnit *u = opaque;
+    hwaddr word = off & ~3ULL;
+    uint32_t v = (uint32_t)val;
+
+    if (word >= A7M4_VFXMIX_SIZE) {
+        return;
+    }
+    if (word == 0) {
+        uint32_t clr = (size == 4) ? v : ((v & MAKE_64BIT_MASK(0, size * 8)) << ((off & 3) * 8));
+        u->intst &= ~clr;
+        a7m4_vfxmix_update_irq(u);
+        return;
+    }
+    if (size != 4) {
+        unsigned shift = (off & 3) * 8;
+        uint32_t mask = MAKE_64BIT_MASK(0, size * 8) << shift;
+        v = (u->regs[word >> 2] & ~mask) | ((v << shift) & mask);
+    }
+    u->regs[word >> 2] = v;
+    if (word == 0x08) {
+        a7m4_vfxmix_update_irq(u);
+    } else if (word == 0x200 && (v & 1)) {
+        u->r0_active = true;
+        u->regs[0x204 >> 2] |= BIT(31);
+    } else if (word == 0x280 && (v & 1)) {
+        u->r1_active = true;
+        u->regs[0x284 >> 2] |= BIT(31);
+    } else if (word == 0x380 && (v & 1)) {
+        u->w0_active = true;
+        u->regs[0x384 >> 2] |= BIT(31);
+        timer_mod(u->done_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + A7M4_VFXMIX_XFER_NS);
+    }
+}
+
+static const MemoryRegionOps a7m4_vfxmix_ops = {
+    .read = a7m4_vfxmix_read,
+    .write = a7m4_vfxmix_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static void a7m4_vfxmix_sync_lower(void *opaque)
+{
+    A7m4VfxmixUnit *u = opaque;
+
+    qemu_set_irq(u->sync_irq, 0);
+}
+
+static void a7m4_vfxmix_sync_tick(void *opaque)
+{
+    A7m4VfxmixUnit *u = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint32_t reg;
+    uint32_t period_ns;
+    int64_t hold;
+
+    if (!u->pipe_r) {
+        return;
+    }
+    reg = u->pipe_r[u->mtg_off >> 2];
+    if (!(reg & BIT(31))) {
+        return;
+    }
+    period_ns = a7m4_vfxmix_period_ns(reg);
+    hold = MIN(CP_MTG_HOLD_NS, (int64_t)period_ns / 2);
+    u->sync_ticks++;
+    qemu_set_irq(u->sync_irq, 1);
+    timer_mod(u->lower_timer, now + hold);
+    if (u->sync_ticks <= 8 || u->sync_ticks % 500 == 0) {
+        error_printf("a7m4-vfxmix%u: sync tick %u at %" PRId64 " ns (reg 0x%08x, %u ns) -> INTID 0x%x\n",
+                     u->ch, u->sync_ticks, now, reg, period_ns,
+                     A7M4_VFXMIX_SYNC_INT0 + u->ch);
+    }
+    u->last_period_ns = period_ns;
+    u->next_ns += period_ns;
+    if (u->next_ns <= now) {
+        u->next_ns = now + period_ns;
+    }
+    timer_mod(u->sync_timer, u->next_ns);
+}
+
+static void a7m4_cp_regs_written(const CpRegs *r, hwaddr word)
+{
+    A7m4VfxmixUnit *u;
+    uint32_t reg;
+    unsigned ch;
+
+    if (!a7m4_vfxmix_inited || r->base != CP_MTG_PIPE_BASE) {
+        return;
+    }
+    if (word < A7M4_VFXMIX_MTG_OFF0 ||
+        word >= A7M4_VFXMIX_MTG_OFF0 + A7M4_VFXMIX_NUM * 0x10 ||
+        ((word - A7M4_VFXMIX_MTG_OFF0) & 0xF) != 0) {
+        return;
+    }
+    ch = (word - A7M4_VFXMIX_MTG_OFF0) / 0x10;
+    u = &a7m4_vfxmix[ch];
+    u->pipe_r = r->r;
+    reg = r->r[word >> 2];
+    if (reg & BIT(31)) {
+        uint32_t period_ns = a7m4_vfxmix_period_ns(reg);
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+        u->last_period_ns = period_ns;
+        if (!timer_pending(u->sync_timer)) {
+            u->next_ns = now + period_ns;
+            timer_mod(u->sync_timer, u->next_ns);
+            error_printf("a7m4-vfxmix%u: MTG sync enabled 0x%" HWADDR_PRIx "=0x%08x (%u ns) -> INTID 0x%x\n",
+                         ch, CP_MTG_PIPE_BASE + word, reg, period_ns,
+                         A7M4_VFXMIX_SYNC_INT0 + ch);
+        }
+    } else if (timer_pending(u->sync_timer)) {
+        timer_del(u->sync_timer);
+        timer_del(u->lower_timer);
+        qemu_set_irq(u->sync_irq, 0);
+    }
+}
+
+static void a7m4_cp_init_vfxmix(MemoryRegion *sysmem, DeviceState *gic)
+{
+    for (unsigned ch = 0; ch < A7M4_VFXMIX_NUM; ch++) {
+        A7m4VfxmixUnit *u = &a7m4_vfxmix[ch];
+        char name[24];
+
+        memset(u, 0, sizeof(*u));
+        u->ch = ch;
+        u->mtg_off = A7M4_VFXMIX_MTG_OFF0 + ch * 0x10;
+        u->done_irq = qdev_get_gpio_in(gic, A7M4_VFXMIX_DONE_INT0 + ch - 32);
+        u->sync_irq = qdev_get_gpio_in(gic, A7M4_VFXMIX_SYNC_INT0 + ch - 32);
+        u->done_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, a7m4_vfxmix_done_fire, u);
+        u->sync_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, a7m4_vfxmix_sync_tick, u);
+        u->lower_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, a7m4_vfxmix_sync_lower, u);
+        snprintf(name, sizeof(name), "a7m4-vfxmix%u", ch);
+        memory_region_init_io(&u->mr, NULL, &a7m4_vfxmix_ops, u, name, A7M4_VFXMIX_SIZE);
+        memory_region_add_subregion_overlap(sysmem,
+                                            A7M4_VFXMIX_BASE0 + ch * A7M4_VFXMIX_STRIDE,
+                                            &u->mr, 2);
+    }
+    a7m4_vfxmix_inited = true;
+    error_printf("sony-a7m4-cp: VFXMIX0..2 at 0x%" HWADDR_PRIx "+0x10000 "
+                 "done INTID 0x%x..0x%x sync INTID 0x%x..0x%x\n",
+                 A7M4_VFXMIX_BASE0, A7M4_VFXMIX_DONE_INT0,
+                 A7M4_VFXMIX_DONE_INT0 + A7M4_VFXMIX_NUM - 1,
+                 A7M4_VFXMIX_SYNC_INT0,
+                 A7M4_VFXMIX_SYNC_INT0 + A7M4_VFXMIX_NUM - 1);
+}
+
 static void a7m4_cp_init_peripherals(MemoryRegion *sysmem, DeviceState *gpio,
                                      DeviceState *gic)
 {
     a7m4_cp_keys_gpio = gpio;
+    if (a7m4_cp_machine) {
+        a7m4_cp_init_vfxmix(sysmem, gic);
+    }
     if (!a7m4_cp_keys) {
         return;
     }
@@ -719,6 +967,11 @@ static void a7m4_cp_init_peripherals(MemoryRegion *sysmem, DeviceState *gpio,
 }
 
 /* ---- sony-a7m4-cp machine subtype registration ---- */
+static void sony_a7m4_cp_instance_init(Object *obj)
+{
+    a7m4_cp_machine = true;
+}
+
 static void sony_a7m4_cp_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -760,9 +1013,10 @@ static void sony_a7m4_cp_class_init(ObjectClass *oc, const void *data)
 }
 
 static const TypeInfo sony_a7m4_cp_machine_type = {
-    .name       = MACHINE_TYPE_NAME("sony-a7m4-cp"),
-    .parent     = TYPE_SONY_A6700_CP_MACHINE,
-    .class_init = sony_a7m4_cp_class_init,
+    .name          = MACHINE_TYPE_NAME("sony-a7m4-cp"),
+    .parent        = TYPE_SONY_A6700_CP_MACHINE,
+    .instance_init = sony_a7m4_cp_instance_init,
+    .class_init    = sony_a7m4_cp_class_init,
 };
 
 static void sony_a7m4_cp_machine_register(void)

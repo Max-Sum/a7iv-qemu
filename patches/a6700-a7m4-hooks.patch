@@ -1,7 +1,6 @@
 diff -ruN a/hw/arm/sony-a6700-cp.c b/hw/arm/sony-a6700-cp.c
---- a/hw/arm/sony-a6700-cp.c	2026-12-14 00:36:42
-+++ b/hw/arm/sony-a6700-cp.c	2026-12-15 18:39:37
-@@ -48,7 +48,9 @@
+--- a/hw/arm/sony-a6700-cp.c
++++ b/hw/arm/sony-a6700-cp.c
  #include "qemu/rcu.h"
  #include "hw/char/pl011.h"
  #include "hw/intc/arm_gic.h"
@@ -11,15 +10,17 @@ diff -ruN a/hw/arm/sony-a6700-cp.c b/hw/arm/sony-a6700-cp.c
  #include "target/arm/cpu.h"
  #include "target/arm/gtimer.h"
  #include "target/arm/cpregs.h"
-@@ -4372,13 +4374,15 @@
+@@ -4371,6 +4373,9 @@
+ {
      qemu_set_irq(m->irq[u], m->done[u] && (m->regs[u]->r[0x0C >> 2] & BIT(8)));
  }
- 
-+static uint16_t a7m4_cp_adc_level_get(unsigned u, unsigned p);
 +
++static uint16_t a7m4_cp_adc_level_get(unsigned u, unsigned p);
++static bool a7m4_cp_adc_oneshot(void);
+ 
  static void cp_adc_latch(CpAdc *m, unsigned u)
  {
-     uint32_t mask = m->regs[u]->r[0] & 0xFFF;
+@@ -4378,7 +4383,7 @@
  
      for (unsigned p = 0; p < CP_ADC_NPORT; p++) {
          if (mask & BIT(p)) {
@@ -28,10 +29,38 @@ diff -ruN a/hw/arm/sony-a6700-cp.c b/hw/arm/sony-a6700-cp.c
          }
      }
  }
-@@ -5825,6 +5829,16 @@
+@@ -4400,7 +4405,8 @@
+                      r[0x0C >> 2], CP_ADC_INTID0 + u,
+                      (r[0x0C >> 2] & BIT(8)) ? "raised" : "not raised (+0x0C bit 8 clear)");
+     }
+-    if ((r[0x08 >> 2] & 3) == 2 && (r[0x04 >> 2] & 1)) {    /* continuous [I, sibling] */
++    if (!a7m4_cp_adc_oneshot() &&
++        (r[0x08 >> 2] & 3) == 2 && (r[0x04 >> 2] & 1)) {    /* continuous [I, sibling] */
+         cp_adc_latch(m, u);
+         m->busy[u] = 1;
+         timer_mod(m->timer[u], qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + CP_ADC_CONT_NS);
+@@ -5141,6 +5147,8 @@
+     return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+ }
+ 
++static void a7m4_cp_regs_written(const CpRegs *r, hwaddr word);
++
+ static void cp_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+ {
+     CpRegs *s = opaque;
+@@ -5170,6 +5178,7 @@
+         cp_evr1_written(s, word);   /* E9870: no-op unless cp-evsel-u1=on */
+         cp_camv_written(s, word);   /* E9767: no-op unless cp-camv-sync=on */
+         cp_ref_written(s, word);    /* E9770: no-op unless cp-mtg-ref-tick=on */
++        a7m4_cp_regs_written(s, word);
+         return;
+     }
+     switch (word & 0xC) {
+@@ -5824,6 +5833,16 @@
+ 
  static bool cp_peer_pull_try(CpDmac *s, unsigned q, uint64_t llp,
                               const char *plan_reason);
- 
++
 +static bool a7m4_cp_link_generic_enabled(void);
 +static bool a7m4_cp_gen_issue(CpDmac *s, unsigned bank, uint32_t q, uint64_t llp);
 +static void a7m4_cp_gen_resp(CpLinkChardev *l, const uint8_t *p, uint32_t plen);
@@ -41,11 +70,10 @@ diff -ruN a/hw/arm/sony-a6700-cp.c b/hw/arm/sony-a6700-cp.c
 +static const char *a7m4_cp_keys_reset_high(void);
 +static void a7m4_cp_init_peripherals(MemoryRegion *sysmem, DeviceState *gpio,
 +                                     DeviceState *gic);
-+
+ 
  static void cp_dmac_issue(CpDmac *s, unsigned bank, uint32_t q)
  {
-     CpDmacCopy copies[CP_DMAC_LIST_CAP];
-@@ -5863,6 +5877,10 @@
+@@ -5863,6 +5882,10 @@
          return;
      }
      llp = s->slot[bank][q][7] | (uint64_t)s->slot[bank][q][8] << 32;
@@ -56,7 +84,7 @@ diff -ruN a/hw/arm/sony-a6700-cp.c b/hw/arm/sony-a6700-cp.c
      cp_dmac_log("issue bank %c q %u", bank ? 'B' : 'A', q);
      reason = cp_dmac_plan(s, bank, llp, copies, &ncopies);
      if (reason && bank == 1 && cp_peer_pull.on &&
-@@ -6392,6 +6410,9 @@
+@@ -6392,6 +6415,9 @@
      MemoryRegion *mr;
      hwaddr xaddr, xlen = len[0];
  
@@ -66,7 +94,7 @@ diff -ruN a/hw/arm/sony-a6700-cp.c b/hw/arm/sony-a6700-cp.c
      if (!cp_link_dram.on) {
          cp_link_fail(l, "WRITE space CP_DRAM while cp-link-dram-write is off");
          return false;
-@@ -6587,6 +6608,9 @@
+@@ -6587,6 +6613,9 @@
      }
      pa = ldq_le_p(p + 8);
      len = ldl_le_p(p + 16);
@@ -76,7 +104,7 @@ diff -ruN a/hw/arm/sony-a6700-cp.c b/hw/arm/sony-a6700-cp.c
      if (space != CP_LINK_SPACE_CP_RING && space != CP_LINK_SPACE_CP_POOL) {
          cp_link_failf(l, "READ_REQ space %u is neither CP_RING nor CP_POOL",
                        space);
-@@ -6957,6 +6981,10 @@
+@@ -6957,6 +6986,10 @@
          cp_link_serve_read(l, p, plen);
          return;
      case CP_LINK_F_READ_RESP:
@@ -87,7 +115,7 @@ diff -ruN a/hw/arm/sony-a6700-cp.c b/hw/arm/sony-a6700-cp.c
          if (cp_peer_pull.on) {
              cp_peer_pull_resp(l, p, plen);
              return;
-@@ -8785,12 +8813,19 @@
+@@ -8785,12 +8818,19 @@
              g_free(high);
              high = with_req;
          }
@@ -107,7 +135,7 @@ diff -ruN a/hw/arm/sony-a6700-cp.c b/hw/arm/sony-a6700-cp.c
      if (s->spi0_slave) {
          cp_create_spi0(s, gpio);
      }
-@@ -11011,3 +11046,5 @@
+@@ -11011,3 +11051,5 @@
  }
  
  type_init(sony_a6700_cp_machine_register)
