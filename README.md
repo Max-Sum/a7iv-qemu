@@ -100,17 +100,17 @@ python3 tools/mk_cp_fixtures.py
 
 ### Interactive Session CLI (Recommended for Verification & Agents)
 
-> **Boot time note:** Cold booting lockstep AP + CP co-simulation to the first OSD frame takes **~60–90 seconds**. Boot once with `tools/emu.py start`, keep the session running, and send keys / inspect PNG screenshots interactively (1–2 seconds per turn) instead of restarting QEMU for each check.
+> **Boot time note:** Cold booting lockstep AP and CP co-simulation to the first OSD frame takes 60 to 90 seconds. Pass `--fast` to run hybrid mode (AP 4-thread MTTCG with `x-cnt-no-bql=on` and CP `-icount shift=1` with `cp-rr-slice-ns=2000000`), which boots in 44 to 48 seconds. Boot once with `tools/emu.py start`, keep the session running, and send keys or inspect PNG screenshots in 1 to 2 seconds per turn instead of restarting QEMU for each check.
 
 ```sh
 # 1. Boot once in the background and wait until OSD is ready (idempotent if already running)
 python3 tools/emu.py start --name demo
-# Optional: --inputs <dir> --sd1 <img1> --sd2 <img2> --cfx <img3> --web-port 8765 --restart
+# Optional: --fast --inputs <dir> --sd1 <img1> --sd2 <img2> --cfx <img3> --web-port 8765 --restart
 
 # 2. Interact and inspect PNG screenshots (auto-waits for OSD update and outputs PNG path)
-python3 tools/emu.py key PLAY            # enter playback first, then open main menu
-python3 tools/emu.py key MENU
+python3 tools/emu.py key MENU            # open main menu directly from shooting preview
 python3 tools/emu.py key DOWN DOWN OK
+python3 tools/emu.py key PLAY            # enter playback mode
 python3 tools/emu.py dial FRONT+ 2       # FRONT+/-, REAR+/-, WHEEL+/-
 python3 tools/emu.py touch 360 240       # 0..719 x 0..479
 python3 tools/emu.py shot /tmp/osd.png   # capture PNG without sending input
@@ -185,7 +185,7 @@ SMP=4 MACHINE_OPTS=",crypt-window-wait=on,pcie-link-gen3=on" ./run.sh 120 runs/a
 │   ├── qemu-a7m4-sdhci-acmd23.patch  # SDHCI v3/v4 Auto-CMD23, v4 32-bit blkcnt & event-driven crypt-wait
 │   ├── qemu-fx2-arm-cnt-no-bql.patch # Opt-in lock-free generic timer (x-cnt-no-bql) for MTTCG
 │   ├── qemu-fx2-nvme-msi.patch       # Plain 64-bit MSI mode (x-msi-only) for QEMU NVMe
-│   ├── qemu-fx2-pl330-mfifo.patch    # Per-channel PL330 MFIFO, O(1) tag_cnt, DMAWMB flush
+│   ├── qemu-fx2-pl330-mfifo.patch    # Per-channel PL330 MFIFO, O(1) tag_cnt, TRM DAR/CCR flush
 │   ├── qemu-fx2-sd-1-ssr-speed.patch # SD Status speed class / UHS grade / video class (C10/U3/V30)
 │   ├── qemu-fx2-sd-2-uhs-i.patch     # SD UHS-I (S18A, CMD11 1.8V switch, SDR50/SDR104, CMD23)
 │   ├── qemu-fx2-sdhci-adma-one-shot.patch # One-shot ADMA2 descriptor execution (avoid multi-vCPU race)

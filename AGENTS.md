@@ -22,12 +22,12 @@
    ```
    - Automatically enables `LOCKSTEP=2000000`, `sdio-host=on`, `display-scanout=on`, `KEEP_ON_CRASH=1`, quiet bridge logs, and `cp front idle`.
    - Waits until `scr0132`/OSD is rendered, saves `boot_ready.png`, and stays alive in the background (default idle auto-stop: 30 min).
-   - Optional flags: `--fast` (AP 4-thread MTTCG + CP `icount shift=1` / `cp-rr-slice-ns=2000000`, ~40–45s cold boot), `--sd1`, `--sd2`, `--cfx`, `--ap-opts`, `--cp-opts`, `--web-port 8765`, `--restart`.
+   - Optional flags: `--fast` (AP 4-thread MTTCG and CP `icount shift=1` with `cp-rr-slice-ns=2000000`, 44 to 48 s cold boot), `--sd1`, `--sd2`, `--cfx`, `--ap-opts`, `--cp-opts`, `--web-port 8765`, `--restart`.
 
-3. **Interact step-by-step and view the returned PNG** (1–2 seconds per turn):
+3. **Interact step-by-step and view the returned PNG** (1 to 2 seconds per turn):
    ```sh
-   python3 tools/emu.py key PLAY            # auto-captures PNG & prints path + screen name
-   python3 tools/emu.py key MENU            # view PNG via your file/image reader, then decide next key
+   python3 tools/emu.py key MENU            # open main menu directly from shooting preview
+   python3 tools/emu.py key PLAY            # auto-captures PNG and prints path and screen name
    python3 tools/emu.py key DOWN DOWN OK    # send a sequence, capture PNG after final key
    python3 tools/emu.py dial FRONT+ 2       # FRONT+/-, REAR+/-, WHEEL+/-
    python3 tools/emu.py touch 360 240       # 0..719 x 0..479 controller coordinates
