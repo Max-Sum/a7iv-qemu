@@ -1,0 +1,260 @@
+diff -ruN a/hw/arm/sony-a6700-cp.c b/hw/arm/sony-a6700-cp.c
+--- a/hw/arm/sony-a6700-cp.c	2026-12-15 18:13:03
++++ b/hw/arm/sony-a6700-cp.c	2026-12-15 18:13:03
+@@ -47,7 +47,9 @@
+ #include "qemu/rcu.h"
+ #include "hw/char/pl011.h"
+ #include "hw/intc/arm_gic.h"
++#include "hw/intc/arm_gic_common.h"
+ #include "hw/sysbus.h"
++#include "hw/i2c/i2c.h"
+ #include "target/arm/cpu.h"
+ #include "target/arm/gtimer.h"
+ #include "target/arm/cpregs.h"
+@@ -4111,6 +4113,16 @@
+ static bool cp_peer_pull_try(CpDmac *s, unsigned q, uint64_t llp,
+                              const char *plan_reason);
+ 
++static bool a7m4_cp_link_generic_enabled(void);
++static bool a7m4_cp_gen_issue(CpDmac *s, unsigned bank, uint32_t q, uint64_t llp);
++static void a7m4_cp_gen_resp(CpLinkChardev *l, const uint8_t *p, uint32_t plen);
++static bool a7m4_cp_link_apply_write(CpLinkChardev *l, unsigned n,
++                                     const uint64_t *pa, const uint32_t *len,
++                                     const uint8_t *data);
++static const char *a7m4_cp_keys_reset_high(void);
++static void a7m4_cp_init_peripherals(MemoryRegion *sysmem, DeviceState *gpio,
++                                     DeviceState *gic);
++
+ static void cp_dmac_issue(CpDmac *s, unsigned bank, uint32_t q)
+ {
+     CpDmacCopy copies[CP_DMAC_LIST_CAP];
+@@ -4149,6 +4161,10 @@
+         return;
+     }
+     llp = s->slot[bank][q][7] | (uint64_t)s->slot[bank][q][8] << 32;
++    if (a7m4_cp_link_generic_enabled()) {
++        a7m4_cp_gen_issue(s, bank, q, llp);
++        return;
++    }
+     cp_dmac_log("issue bank %c q %u", bank ? 'B' : 'A', q);
+     reason = cp_dmac_plan(s, bank, llp, copies, &ncopies);
+     if (reason && bank == 1 && cp_peer_pull.on &&
+@@ -4678,6 +4694,9 @@
+     MemoryRegion *mr;
+     hwaddr xaddr, xlen = len[0];
+ 
++    if (a7m4_cp_link_generic_enabled()) {
++        return a7m4_cp_link_apply_write(l, n, pa, len, data);
++    }
+     if (!cp_link_dram.on) {
+         cp_link_fail(l, "WRITE space CP_DRAM while cp-link-dram-write is off");
+         return false;
+@@ -4873,6 +4892,9 @@
+     }
+     pa = ldq_le_p(p + 8);
+     len = ldl_le_p(p + 16);
++    if (a7m4_cp_link_generic_enabled() && space == CP_LINK_SPACE_CP_DRAM) {
++        space = CP_LINK_SPACE_CP_POOL;
++    }
+     if (space != CP_LINK_SPACE_CP_RING && space != CP_LINK_SPACE_CP_POOL) {
+         cp_link_failf(l, "READ_REQ space %u is neither CP_RING nor CP_POOL",
+                       space);
+@@ -5243,6 +5265,10 @@
+         cp_link_serve_read(l, p, plen);
+         return;
+     case CP_LINK_F_READ_RESP:
++        if (a7m4_cp_link_generic_enabled()) {
++            a7m4_cp_gen_resp(l, p, plen);
++            return;
++        }
+         if (cp_peer_pull.on) {
+             cp_peer_pull_resp(l, p, plen);
+             return;
+@@ -6823,16 +6849,20 @@
+          * reset-high list: E9428 [A] Adam BOOT_ERR P9.4 (active low [I]) reads 1 from reset (no
+          * error); E9772 lens detect P17.21 reads 1 from reset (empty mount).
+          */
+-        g_autofree char *high = g_strdup_printf("%s%s%s", s->adam_stub ? "9.4" : "",
+-                                                s->adam_stub && cp_lens_detect_open ? "," : "",
+-                                                cp_lens_detect_open ?
+-                                                CP_LENS_DETECT_RESET_HIGH : "");
++        const char *kh = a7m4_cp_keys_reset_high();
++        g_autofree char *high0 = g_strdup_printf("%s%s%s", s->adam_stub ? "9.4" : "",
++                                                 s->adam_stub && cp_lens_detect_open ? "," : "",
++                                                 cp_lens_detect_open ?
++                                                 CP_LENS_DETECT_RESET_HIGH : "");
++        g_autofree char *high = g_strdup_printf("%s%s%s", high0,
++                                                *high0 && *kh ? "," : "", kh);
+         if (*high) {
+             qdev_prop_set_string(gpio, "reset-high", high);
+         }
+     }
+     sysbus_realize_and_unref(SYS_BUS_DEVICE(gpio), &error_fatal);
+     sysbus_mmio_map(SYS_BUS_DEVICE(gpio), 0, 0xF101D000ULL);
++    a7m4_cp_init_peripherals(sysmem, gpio, gic);
+     if (s->adam_stub) {
+         if (!s->ospi_model || !s->ospi_flash || !s->dma330) {
+             error_report("sony-a6700-cp: adam-stub=on needs cp-ospi-model=on, "
+@@ -8566,3 +8596,5 @@
+ }
+ 
+ type_init(sony_a6700_cp_machine_register)
++
++#include "sony-a7m4-cp.c"
+diff -ruN a/hw/arm/sony-a6700.c b/hw/arm/sony-a6700.c
+--- a/hw/arm/sony-a6700.c	2026-12-15 18:13:03
++++ b/hw/arm/sony-a6700.c	2026-12-15 18:13:03
+@@ -33,6 +33,7 @@
+ #include "hw/misc/unimp.h"
+ #include "hw/qdev-properties.h"
+ #include "hw/sysbus.h"
++#include "hw/i2c/i2c.h"
+ #include "migration/vmstate.h"
+ #include "migration/blocker.h"
+ #include "migration/qemu-file-types.h"
+@@ -715,6 +716,8 @@
+     return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+ }
+ 
++static void a7m4_scu_write_hook(A6700Regs *s, hwaddr word, uint32_t v, bool is_default);
++
+ static void a6700_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+ {
+     A6700Regs *s = opaque;
+@@ -860,11 +863,13 @@
+             s->r[word >> 2] = v;
+             break;
+         default:
++            a7m4_scu_write_hook(s, word, v, true);
+             return;
+         }
+     } else {
+         s->r[word >> 2] = v;
+     }
++    a7m4_scu_write_hook(s, word, v, false);
+     if (s->crypt_window) {
+         if (word == 0x00) {
+             a6700_crypt_window_arm(s->crypt_window, s->r[0]);
+@@ -2691,6 +2696,8 @@
+  * One snapshot: read the latched window, hash it, report its statistics, write the
+  * raw dump and then the JSON receipt (so a receipt always names an existing raw).
+  */
++static void a7m4_scanout_console_blit(A6700Scanout *tap, unsigned idx);
++
+ static void a6700_scanout_snapshot(A6700Scanout *tap, int idx, unsigned gpe,
+                                    uint64_t draw_count, uint32_t op,
+                                    const char *kind, uint32_t dst, uint32_t w,
+@@ -3061,6 +3068,7 @@
+                          "later draws are counted but not written\n",
+                          tap->max_frames);
+         }
++        a7m4_scanout_console_blit(tap, idx);
+         return;
+     }
+     a6700_scanout_snapshot(tap, idx, gpe, draw_count, op, kind, dst, w, h,
+@@ -14228,6 +14236,18 @@
+  * the LOW/HIGH tail/flag word of one of the four AP ring pages, inside the
+  * first MiB of AP DRAM); nothing is written when any part is refused.
+  */
++static bool a7m4_link_generic_enabled(void);
++static bool a7m4_link_apply_write(A6700LinkChardev *l, A6700CpStub *stub,
++                                  unsigned n, const uint64_t *pa,
++                                  const uint32_t *len, const uint8_t *data);
++static bool a7m4_link_handle_read_req(A6700LinkChardev *l, A6700CpStub *stub,
++                                      const uint8_t *p, size_t plen);
++static bool a7m4_pciedma_generic_issue(A6700Pciedma *s, unsigned bank,
++                                       uint32_t q, hwaddr base, uint32_t cmd);
++static void a7m4_pciedma_generic_resp(A6700Pciedma *s, uint32_t id,
++                                      uint16_t status, const uint8_t *data,
++                                      size_t len);
++
+ static bool a6700_link_apply_write(A6700LinkChardev *l, unsigned space,
+                                    const uint8_t *p, size_t plen)
+ {
+@@ -14277,6 +14297,9 @@
+         a6700_link_fail(l, "WRITE into a non-AP space is refused");
+         return false;
+     }
++    if (a7m4_link_generic_enabled()) {
++        return a7m4_link_apply_write(l, stub, n, pa, len, data);
++    }
+     for (i = 0; i < n; i++) {
+         unsigned pg;
+         uint32_t woff;
+@@ -14519,6 +14542,9 @@
+         a6700_link_apply_write(l, p[0], p, plen);
+         return;
+     case A6700_LINK_F_READ_REQ:
++        if (a7m4_link_handle_read_req(l, stub, p, plen)) {
++            return;
++        }
+         if (a6700_serve_pull.on && plen == A6700_LINK_READ_REQ_SIZE &&
+             p[4] == A6700_LINK_SPACE_AP_DRAM) {
+             if (p[5] || p[6] || p[7] || ldl_le_p(p + 20) != 0 ||
+@@ -14749,7 +14775,8 @@
+     }
+     if (space != A6700_LINK_SPACE_CP_RING &&
+         space != A6700_LINK_SPACE_CP_POOL &&
+-        !(space == A6700_LINK_SPACE_CP_DRAM && a6700_icdt_dma_on)) {
++        !(space == A6700_LINK_SPACE_CP_DRAM &&
++          (a6700_icdt_dma_on || a7m4_link_generic_enabled()))) {
+         error_printf("a6700-cp-link: outbound write to space %u is not a "
+                      "peer space; refused\n", space);
+         return false;
+@@ -14836,7 +14863,8 @@
+     uint8_t body[A6700_LINK_READ_REQ_SIZE];
+ 
+     if (space != A6700_LINK_SPACE_CP_RING &&
+-        space != A6700_LINK_SPACE_CP_POOL) {
++        space != A6700_LINK_SPACE_CP_POOL &&
++        !(space == A6700_LINK_SPACE_CP_DRAM && a7m4_link_generic_enabled())) {
+         error_printf("a6700-cp-link: READ_REQ space %u is not a peer space; "
+                      "refused\n", space);
+         return false;
+@@ -15484,6 +15512,9 @@
+                                   "the cp-link peer is not ready", e, n);
+         return false;
+     }
++    if (a7m4_link_generic_enabled()) {
++        return a7m4_pciedma_generic_issue(s, bank, q, base, cmd);
++    }
+     if (a6700_icdt_dma_on && bank == 0 && q == A6700_ICDT_QUEUE &&
+         cmd == A6700_PCIEDMA_CMD_LIST) {
+         /* E9594: the AP -> CP icdt list; every other (bank, q, cmd) keeps the refusal below */
+@@ -15702,6 +15733,10 @@
+ {
+     unsigned q;
+ 
++    if (a7m4_link_generic_enabled()) {
++        a7m4_pciedma_generic_resp(s, id, status, data, len);
++        return;
++    }
+     if (!s->link_pull.used) {
+         error_printf("a6700-pciedma: READ_RESP id %u with no pull "
+                      "outstanding; ignored\n", id);
+@@ -18005,6 +18040,11 @@
+     ((SonyA6700MachineState *)obj)->cp_osd_bound = value;
+ }
+ 
++static void a7m4_ap_init_peripherals(SonyA6700MachineState *ms,
++                                     MemoryRegion *sysmem,
++                                     DeviceState *gic,
++                                     MemoryRegion *dma);
++
+ static void sony_a6700_init(MachineState *machine)
+ {
+     SonyA6700MachineState *ms = (SonyA6700MachineState *)machine;
+@@ -19150,6 +19190,7 @@
+                      "SCU RAM value");
+     }
+ 
++    a7m4_ap_init_peripherals(ms, sysmem, gic, dma);
+     a6700_load_boot(machine);
+     a6700_timebase_start(&ms->tb, "sony-a6700");
+     a6700_runctl_start(&ms->rc, "sony-a6700");
+@@ -20337,3 +20378,5 @@
+ }
+ 
+ type_init(sony_a6700_machine_register)
++
++#include "sony-a7m4.c"

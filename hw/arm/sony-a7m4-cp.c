@@ -1,0 +1,751 @@
+/*
+ * Sony ILCE-7M4 (A7 IV, CXD90057 / BIONZ XR) CP machine and board peripherals.
+ *
+ * Included at the end of hw/arm/sony-a6700-cp.c (via patches/a6700-a7m4-hooks.patch)
+ * so that upstream-a6700/ stays verbatim upstream (AlphaPrism-dev/emulators c9ac65c)
+ * while all A7 IV CP-side logic lives in this file:
+ *   - sony-a7m4-cp machine subtype (parent sony-a6700-cp)
+ *   - Generic DMAC cp-link copier (cp-link-generic) for A7 IV ring geometry
+ *   - CP GPIO keys (cp-keys, Backup map B) + sub-micro CAkey front-word stand-in
+ *   - CP pbl_tpu front dial / control wheel (jog ch 4/5)
+ *   - CP pbl_adc collar & mode dial (adc)
+ *   - FocalTech-compatible I2C touch panel at 0x20 on i2c0 (INTID 0x134) + VGA stand-in
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+/* ---- CP GPIO keys, TPU, ADC, and FocalTech I2C touch state ---- */
+#define A7M4_CP_KEYS_RESET_HIGH "7.18,7.20,11.20,17.9,17.10,17.11,17.12,17.18"
+static bool a7m4_cp_keys;
+static DeviceState *a7m4_cp_keys_gpio;
+static CpRegs *a7m4_cp_tpu;
+static GICState *a7m4_cp_keys_gic;
+static int a7m4_cp_touch_int = -1;
+static qemu_irq a7m4_cp_touch_irq;
+
+/*
+ * FocalTech-style touch controller at 0x20 on CP i2c0 (0xF1012000, INTID 0x1AD).
+ * INT = INTID 0x134 (edge). 13-byte burst from reg 0x02 TD_STATUS; 0x91 heartbeat;
+ * raw controller units 0..719 x 0..479.
+ */
+#define TYPE_A7M4_TOUCH "a7m4-touch"
+OBJECT_DECLARE_SIMPLE_TYPE(A7m4Touch, A7M4_TOUCH)
+struct A7m4Touch {
+    I2CSlave parent_obj;
+    uint8_t regs[256];
+    uint8_t ptr;
+    bool first;
+    unsigned reads, writes;
+    bool down_unread;
+    bool burst;
+    bool release_pending;
+    unsigned rx, ry;
+    bool down;
+    QEMUTimer *rep;
+};
+static A7m4Touch *a7m4_cp_touch;
+
+static void a7m4_touch_set_point(A7m4Touch *t, unsigned x, unsigned y, bool down);
+
+static int a7m4_touch_event(I2CSlave *i2c, enum i2c_event ev)
+{
+    A7m4Touch *t = A7M4_TOUCH(i2c);
+
+    if (ev == I2C_START_SEND) {
+        t->first = true;
+    } else if (ev == I2C_FINISH && t->burst) {
+        t->burst = false;
+        t->down_unread = false;
+        if (t->release_pending) {
+            t->release_pending = false;
+            a7m4_touch_set_point(t, t->rx, t->ry, false);
+            if (a7m4_cp_touch_irq) {
+                qemu_irq_pulse(a7m4_cp_touch_irq);
+            }
+        }
+    }
+    return 0;
+}
+
+static int a7m4_touch_send(I2CSlave *i2c, uint8_t data)
+{
+    A7m4Touch *t = A7M4_TOUCH(i2c);
+
+    if (t->writes++ < 64) {
+        error_printf("a7m4-touch@%02x: write 0x%02x%s\n", i2c->address, data,
+                     t->first ? " (reg)" : "");
+    }
+    if (t->first) {
+        t->ptr = data;
+        t->first = false;
+    } else {
+        t->regs[t->ptr++] = data;
+    }
+    return 0;
+}
+
+static uint8_t a7m4_touch_recv(I2CSlave *i2c)
+{
+    A7m4Touch *t = A7M4_TOUCH(i2c);
+    uint8_t v;
+
+    if (t->ptr == 0x91) {
+        t->regs[0x91]++;
+    }
+    if (t->ptr == 0x02) {
+        t->burst = true;
+    }
+    v = t->regs[t->ptr++];
+    if (t->reads++ < 64) {
+        error_printf("a7m4-touch@%02x: read reg 0x%02x -> 0x%02x\n", i2c->address,
+                     (uint8_t)(t->ptr - 1), v);
+    }
+    return v;
+}
+
+static void a7m4_touch_set_point(A7m4Touch *t, unsigned x, unsigned y, bool down)
+{
+    t->regs[0x02] = down ? 1 : 0;
+    t->regs[0x03] = (down ? 0 : 1) << 6 | ((x >> 8) & 0x0F);
+    t->regs[0x04] = x & 0xFF;
+    t->regs[0x05] = (y >> 8) & 0x0F;
+    t->regs[0x06] = y & 0xFF;
+    t->regs[0x07] = down ? 0x20 : 0;
+    t->regs[0x08] = down ? 0x10 : 0;
+}
+
+#define A7M4_TOUCH_REPORT_NS (16 * SCALE_MS)
+
+static void a7m4_touch_report(void *opaque)
+{
+    A7m4Touch *t = opaque;
+
+    if (!t->down) {
+        return;
+    }
+    if (!t->down_unread) {
+        t->regs[0x03] = (2 << 6) | (t->regs[0x03] & 0x0F);
+    }
+    if (a7m4_cp_touch_irq) {
+        qemu_irq_pulse(a7m4_cp_touch_irq);
+    }
+    timer_mod(t->rep, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + A7M4_TOUCH_REPORT_NS);
+}
+
+static void a7m4_touch_realize(DeviceState *dev, Error **errp)
+{
+    A7m4Touch *t = A7M4_TOUCH(dev);
+
+    t->rep = timer_new_ns(QEMU_CLOCK_VIRTUAL, a7m4_touch_report, t);
+    memset(t->regs, 0, sizeof(t->regs));
+    t->regs[0x03] = 0xC0;
+    t->regs[0x09] = 0xC0;
+    t->regs[0xA6] = 0x01;
+}
+
+static void a7m4_touch_class_init(ObjectClass *oc, const void *data)
+{
+    I2CSlaveClass *k = I2C_SLAVE_CLASS(oc);
+
+    DEVICE_CLASS(oc)->realize = a7m4_touch_realize;
+    k->event = a7m4_touch_event;
+    k->send = a7m4_touch_send;
+    k->recv = a7m4_touch_recv;
+}
+
+static const TypeInfo a7m4_touch_info = {
+    .name = TYPE_A7M4_TOUCH,
+    .parent = TYPE_I2C_SLAVE,
+    .instance_size = sizeof(A7m4Touch),
+    .class_init = a7m4_touch_class_init,
+};
+
+#define TYPE_A7M4_I2C_NACK "a7m4-cp-i2c-nack"
+static int a7m4_nack_event(I2CSlave *i2c, enum i2c_event ev)
+{
+    static unsigned n;
+
+    if ((ev == I2C_START_SEND || ev == I2C_START_RECV) && n++ < 64) {
+        error_printf("a7m4-cp-i2c: ch0 addr 0x%02x %s -> NACK\n", i2c->address,
+                     ev == I2C_START_SEND ? "write" : "read");
+    }
+    return -1;
+}
+
+static void a7m4_nack_class_init(ObjectClass *oc, const void *data)
+{
+    I2C_SLAVE_CLASS(oc)->event = a7m4_nack_event;
+}
+
+static const TypeInfo a7m4_nack_info = {
+    .name = TYPE_A7M4_I2C_NACK,
+    .parent = TYPE_I2C_SLAVE,
+    .instance_size = sizeof(I2CSlave),
+    .class_init = a7m4_nack_class_init,
+};
+
+/* ---- Generic DMAC cp-link copier (cp-link-generic=on, default off) ---- */
+#define A7M4_CP_GEN_LIST_MAX  16
+#define A7M4_CP_GEN_WCHUNK    0xF00U
+#define A7M4_CP_GEN_RCHUNK    (CP_LINK_MAX_PAYLOAD - CP_LINK_READ_RESP_HDR)
+#define A7M4_CP_GEN_AP_OFF    0x400000000ULL
+
+static bool a7m4_cp_link_generic;
+static struct {
+    bool busy;
+    unsigned q;
+    uint32_t id, len, off;
+    uint64_t src, dst;
+    unsigned issues[2], writes, reads, aborts;
+} a7m4_cp_gen;
+
+static bool a7m4_cp_link_generic_enabled(void)
+{
+    return a7m4_cp_link_generic;
+}
+
+static bool a7m4_cp_link_generic_get(Object *obj, Error **errp)
+{
+    return a7m4_cp_link_generic;
+}
+
+static void a7m4_cp_link_generic_set(Object *obj, bool v, Error **errp)
+{
+    a7m4_cp_link_generic = v;
+}
+
+static void a7m4_cp_gen_finish(CpDmac *s, unsigned bank, unsigned q, bool ok,
+                               const char *why)
+{
+    s->status[bank] |= 1u << (ok ? q : 16 + q);
+    cp_dmac_update_irq(s);
+    if (!ok) {
+        a7m4_cp_gen.aborts++;
+        error_printf("a7m4-cp-dmac: generic bank %c q %u ABORT: %s (abort %u)\n",
+                     bank ? 'B' : 'A', q, why, a7m4_cp_gen.aborts);
+    }
+}
+
+static bool a7m4_cp_gen_send_write(CpLinkChardev *l, uint64_t ap_pa,
+                                   const uint8_t *data, uint32_t len)
+{
+    uint8_t body[CP_LINK_WRITE_HDR + CP_LINK_PART_SIZE + A7M4_CP_GEN_WCHUNK];
+
+    memset(body, 0, CP_LINK_WRITE_HDR + CP_LINK_PART_SIZE);
+    body[0] = CP_LINK_SPACE_AP;
+    body[1] = 1;
+    stq_le_p(body + CP_LINK_WRITE_HDR, ap_pa);
+    stl_le_p(body + CP_LINK_WRITE_HDR + 8, len);
+    memcpy(body + CP_LINK_WRITE_HDR + CP_LINK_PART_SIZE, data, len);
+    return cp_link_send(l, CP_LINK_F_WRITE, body,
+                        CP_LINK_WRITE_HDR + CP_LINK_PART_SIZE + len);
+}
+
+static bool a7m4_cp_gen_read_req(CpLinkChardev *l)
+{
+    uint8_t body[CP_LINK_READ_REQ_SIZE];
+
+    a7m4_cp_gen.id++;
+    stl_le_p(body + 0, a7m4_cp_gen.id);
+    body[4] = CP_LINK_SPACE_AP_DRAM;
+    body[5] = body[6] = body[7] = 0;
+    stq_le_p(body + 8, a7m4_cp_gen.src + a7m4_cp_gen.off);
+    stl_le_p(body + 16, MIN(a7m4_cp_gen.len - a7m4_cp_gen.off, A7M4_CP_GEN_RCHUNK));
+    stl_le_p(body + 20, 0);
+    a7m4_cp_gen.reads++;
+    return cp_link_send(l, CP_LINK_F_READ_REQ, body, sizeof(body));
+}
+
+static bool a7m4_cp_gen_issue(CpDmac *s, unsigned bank, uint32_t q, uint64_t llp)
+{
+    CpLinkChardev *l = s->link;
+    uint32_t ent[A7M4_CP_GEN_LIST_MAX][6];
+    uint8_t buf[A7M4_CP_GEN_WCHUNK];
+    unsigned n, i;
+
+    a7m4_cp_gen.issues[bank]++;
+    for (n = 0; n < A7M4_CP_GEN_LIST_MAX; n++) {
+        if (!cp_dmac_local_ok(llp + n * 0x18ULL, 0x18)) {
+            a7m4_cp_gen_finish(s, bank, q, false, "list outside CP DRAM");
+            return false;
+        }
+        address_space_rw(&address_space_memory, llp + n * 0x18ULL,
+                         MEMTXATTRS_UNSPECIFIED, ent[n], 0x18, false);
+        if (ent[n][0] == 6) {
+            break;
+        }
+    }
+    if (n == 0 || n == A7M4_CP_GEN_LIST_MAX) {
+        a7m4_cp_gen_finish(s, bank, q, false, "empty or unterminated list");
+        return false;
+    }
+    if (a7m4_cp_gen.issues[bank] <= 24 || a7m4_cp_gen.issues[bank] % 500 == 0) {
+        error_printf("a7m4-cp-dmac: generic issue #%u bank %c q %u:",
+                     a7m4_cp_gen.issues[bank], bank ? 'B' : 'A', q);
+        for (i = 0; i < n; i++) {
+            error_printf(" [kind %u len 0x%x src 0x%" PRIx64 " dst 0x%" PRIx64 "]",
+                         ent[i][0], ent[i][1],
+                         (uint64_t)ent[i][2] | (uint64_t)ent[i][3] << 32,
+                         (uint64_t)ent[i][4] | (uint64_t)ent[i][5] << 32);
+        }
+        error_printf("\n");
+    }
+    for (i = 0; i < n; i++) {
+        uint32_t len = ent[i][1], off;
+        uint64_t src = (uint64_t)ent[i][2] | (uint64_t)ent[i][3] << 32;
+        uint64_t dst = (uint64_t)ent[i][4] | (uint64_t)ent[i][5] << 32;
+
+        if (len == 0) {
+            continue;
+        }
+        if (bank == 1) {
+            if (i != n - 1 || a7m4_cp_gen.busy || !cp_dmac_local_ok(dst, len) ||
+                !l || !l->ready || l->failed) {
+                a7m4_cp_gen_finish(s, bank, q, false, "remote src: not the last entry, "
+                                   "busy, bad dst or link down");
+                return false;
+            }
+            a7m4_cp_gen.busy = true;
+            a7m4_cp_gen.q = q;
+            a7m4_cp_gen.src = A7M4_CP_GEN_AP_OFF + (src & 0xFFFFFFFFULL);
+            a7m4_cp_gen.dst = dst;
+            a7m4_cp_gen.len = len;
+            a7m4_cp_gen.off = 0;
+            if (!a7m4_cp_gen_read_req(l)) {
+                a7m4_cp_gen.busy = false;
+                a7m4_cp_gen_finish(s, bank, q, false, "READ_REQ not sent");
+                return false;
+            }
+            return true;
+        }
+        if (!cp_dmac_local_ok(src, len)) {
+            a7m4_cp_gen_finish(s, bank, q, false, "local src outside CP DRAM");
+            return false;
+        }
+        for (off = 0; off < len; off += A7M4_CP_GEN_WCHUNK) {
+            uint32_t c = MIN(A7M4_CP_GEN_WCHUNK, len - off);
+
+            address_space_rw(&address_space_memory, src + off,
+                             MEMTXATTRS_UNSPECIFIED, buf, c, false);
+            if (bank == 0) {
+                if (!l || !l->ready || l->failed ||
+                    !a7m4_cp_gen_send_write(l, A7M4_CP_GEN_AP_OFF + (dst & 0xFFFFFFFFULL) + off,
+                                            buf, c)) {
+                    a7m4_cp_gen_finish(s, bank, q, false, "WRITE not sent");
+                    return false;
+                }
+                a7m4_cp_gen.writes++;
+            }
+        }
+    }
+    a7m4_cp_gen_finish(s, bank, q, true, NULL);
+    return true;
+}
+
+static void a7m4_cp_gen_resp(CpLinkChardev *l, const uint8_t *p, uint32_t plen)
+{
+    CpDmac *s = l->dmac;
+    uint32_t id, status, len;
+
+    if (plen < CP_LINK_READ_RESP_HDR) {
+        cp_link_fail(l, "READ_RESP is shorter than 8 bytes");
+        return;
+    }
+    id = ldl_le_p(p);
+    status = lduw_le_p(p + 4);
+    len = lduw_le_p(p + 6);
+    if (len != plen - CP_LINK_READ_RESP_HDR || !s) {
+        cp_link_fail(l, "READ_RESP length does not match its body");
+        return;
+    }
+    if (!a7m4_cp_gen.busy || id != a7m4_cp_gen.id) {
+        error_printf("a7m4-cp-dmac: READ_RESP id %u matches no pull; ignored\n", id);
+        return;
+    }
+    if (status != 0 || len != MIN(a7m4_cp_gen.len - a7m4_cp_gen.off, A7M4_CP_GEN_RCHUNK)) {
+        a7m4_cp_gen.busy = false;
+        a7m4_cp_gen_finish(s, 1, a7m4_cp_gen.q, false, "READ_RESP refused or short");
+        return;
+    }
+    address_space_rw(&address_space_memory, a7m4_cp_gen.dst + a7m4_cp_gen.off,
+                     MEMTXATTRS_UNSPECIFIED, (void *)(p + 8), len, true);
+    a7m4_cp_gen.off += len;
+    if (a7m4_cp_gen.off < a7m4_cp_gen.len) {
+        if (!a7m4_cp_gen_read_req(l)) {
+            a7m4_cp_gen.busy = false;
+            a7m4_cp_gen_finish(s, 1, a7m4_cp_gen.q, false, "next READ_REQ not sent");
+        }
+        return;
+    }
+    a7m4_cp_gen.busy = false;
+    a7m4_cp_gen_finish(s, 1, a7m4_cp_gen.q, true, NULL);
+}
+
+static bool a7m4_cp_link_apply_write(CpLinkChardev *l, unsigned n,
+                                     const uint64_t *pa, const uint32_t *len,
+                                     const uint8_t *data)
+{
+    unsigned i;
+
+    for (i = 0; i < n; i++) {
+        if (pa[i] >= CP_LINK_DRAM_HIGH || len[i] > CP_LINK_DRAM_HIGH - pa[i]) {
+            cp_link_failf(l, "generic WRITE CP_DRAM PA 0x%" PRIx64 " len %u "
+                          "is outside CP DRAM", pa[i], len[i]);
+            return false;
+        }
+    }
+    for (i = 0; i < n; i++) {
+        if (address_space_write(&address_space_memory, pa[i],
+                                MEMTXATTRS_UNSPECIFIED, data,
+                                len[i]) != MEMTX_OK) {
+            cp_link_failf(l, "generic WRITE CP_DRAM PA 0x%" PRIx64 " len %u "
+                          "failed (not RAM? cp-dram-window off?)", pa[i], len[i]);
+            return false;
+        }
+        data += len[i];
+    }
+    cp_link_dram.frames++;
+    if (cp_link_dram.frames <= 32 || cp_link_dram.frames % 256 == 0) {
+        error_printf("a7m4-cp-link: generic WRITE #%u CP_DRAM PA 0x%" PRIx64
+                     " len %u (parts %u)\n", cp_link_dram.frames, pa[0],
+                     len[0], n);
+    }
+    return true;
+}
+
+/* ---- CP GPIO keys, CAkey front-word stand-in, TPU jog, ADC, Touch ---- */
+static const struct {
+    const char *name;
+    unsigned port, pin;
+} a7m4_cp_key_names[] = {
+    { "rec", 17, 9 }, { "c2", 17, 10 }, { "c3", 17, 11 }, { "fn", 17, 12 }, { "c4", 17, 18 },
+    { "sw7.18", 7, 18 }, { "sw7.19", 7, 19 }, { "sw7.20", 7, 20 }, { "sw11.20", 11, 20 },
+};
+
+#define A7M4_CP_FRONT_WORD_PA    0xF537C0ULL
+#define A7M4_CP_FRONT_VALID_PA   0xF537BDULL
+#define A7M4_CP_FRONT_RELEASED   0x601U
+static uint32_t a7m4_cp_front_word = A7M4_CP_FRONT_RELEASED;
+static const struct {
+    const char *name;
+    unsigned bit, pressed;
+} a7m4_cp_front_names[] = {
+    { "power", 0, 0 }, { "play", 1, 1 }, { "menu", 2, 1 }, { "front5", 5, 1 },
+    { "front9", 9, 0 }, { "front10", 10, 0 }, { "front11", 11, 1 },
+};
+
+static void a7m4_cp_front_store(void)
+{
+    uint32_t le = cpu_to_le32(a7m4_cp_front_word);
+    uint8_t valid;
+
+    address_space_write(&address_space_memory, A7M4_CP_FRONT_WORD_PA,
+                        MEMTXATTRS_UNSPECIFIED, &le, sizeof(le));
+    address_space_read(&address_space_memory, A7M4_CP_FRONT_VALID_PA,
+                       MEMTXATTRS_UNSPECIFIED, &valid, 1);
+    valid |= 1;
+    address_space_write(&address_space_memory, A7M4_CP_FRONT_VALID_PA,
+                        MEMTXATTRS_UNSPECIFIED, &valid, 1);
+}
+
+static char *sony_a7m4_cp_get_jog(Object *obj, Error **errp)
+{
+    return g_strdup("");
+}
+
+static void sony_a7m4_cp_set_jog(Object *obj, const char *value, Error **errp)
+{
+    unsigned ch;
+    int delta;
+    uint32_t *w;
+
+    if (!a7m4_cp_tpu) {
+        error_setg(errp, "jog needs cp-keys=on and a realized machine");
+        return;
+    }
+    if (sscanf(value, "%u %d", &ch, &delta) != 2 || ch >= 6) {
+        error_setg(errp, "jog: expected '<ch 0..5> <delta>'");
+        return;
+    }
+    w = &a7m4_cp_tpu->r[(ch * 0x1000 + 0x14) / 4];
+    *w = (*w & ~0xFFFFu) | ((*w + (uint32_t)delta) & 0xFFFFu);
+    error_printf("sony-a7m4-cp: jog ch %u %+d -> counter 0x%04x\n", ch, delta, *w & 0xFFFF);
+}
+
+static void sony_a7m4_cp_get_touch_int(Object *obj, Visitor *v, const char *name,
+                                       void *opaque, Error **errp)
+{
+    int32_t x = a7m4_cp_touch_int;
+
+    visit_type_int32(v, name, &x, errp);
+}
+
+static void sony_a7m4_cp_set_touch_int(Object *obj, Visitor *v, const char *name,
+                                       void *opaque, Error **errp)
+{
+    int32_t x;
+
+    if (visit_type_int32(v, name, &x, errp)) {
+        a7m4_cp_touch_int = x < 24 ? x : -1;
+    }
+}
+
+static char *sony_a7m4_cp_get_gic_enabled(Object *obj, Error **errp)
+{
+    GString *g = g_string_new("");
+    unsigned i;
+
+    if (a7m4_cp_keys_gic) {
+        for (i = 0; i < a7m4_cp_keys_gic->num_irq; i++) {
+            if (a7m4_cp_keys_gic->irq_state[i].enabled) {
+                g_string_append_printf(g, "%u ", i);
+            }
+            if (i == 0x134) {
+                g_string_append_printf(g, "[308: en %x pend %x act %x lvl %x edge %x] ",
+                                       a7m4_cp_keys_gic->irq_state[i].enabled,
+                                       a7m4_cp_keys_gic->irq_state[i].pending,
+                                       a7m4_cp_keys_gic->irq_state[i].active,
+                                       a7m4_cp_keys_gic->irq_state[i].level,
+                                       a7m4_cp_keys_gic->irq_state[i].edge_trigger);
+            }
+        }
+    }
+    return g_string_free(g, false);
+}
+
+/*
+ * LOOKAHEAD stand-in [A]: Backup touch calibration multipliers (0x7B0018/19 = 640/480)
+ * are missing from the CP fixture so 0x1484D3E/0x1484D46 stay 0. Inject 639/479 once
+ * at first touch so VGA coordinates map across 0..719 x 0..479.
+ */
+static void a7m4_cp_touch_standin(void)
+{
+    static bool done;
+    uint16_t sx = cpu_to_le16(639), sy = cpu_to_le16(479);
+
+    if (done) {
+        return;
+    }
+    done = true;
+    address_space_write(&address_space_memory, 0x1484D3E, MEMTXATTRS_UNSPECIFIED, &sx, 2);
+    address_space_write(&address_space_memory, 0x1484D46, MEMTXATTRS_UNSPECIFIED, &sy, 2);
+    error_printf("sony-a7m4-cp: touch LOOKAHEAD: VGA calibration 639/479 written\n");
+}
+
+static char *sony_a7m4_cp_get_adc(Object *obj, Error **errp)
+{
+    return g_strdup("");
+}
+
+static void sony_a7m4_cp_set_adc(Object *obj, const char *value, Error **errp)
+{
+    unsigned unit, port, v;
+    uint32_t le;
+
+    if (!a7m4_cp_keys || sscanf(value, "%u %u %i", &unit, &port, &v) != 3 ||
+        unit > 1 || port > 11 || v > 0x3FF) {
+        error_setg(errp, "adc: expected '<unit 0..1> <port 0..11> <0..0x3ff>' (cp-keys=on)");
+        return;
+    }
+    le = cpu_to_le32(v);
+    address_space_write(&address_space_memory, 0xF1040000ULL + unit * 0x1000 + 0x14 + 4 * port,
+                        MEMTXATTRS_UNSPECIFIED, &le, 4);
+    error_printf("sony-a7m4-cp: adc %u.%u = 0x%03x\n", unit, port, v);
+}
+
+static char *sony_a7m4_cp_get_touch(Object *obj, Error **errp)
+{
+    return g_strdup("");
+}
+
+static void sony_a7m4_cp_set_touch(Object *obj, const char *value, Error **errp)
+{
+    unsigned x, y;
+    char act[16];
+
+    if (!a7m4_cp_touch) {
+        error_setg(errp, "touch needs cp-keys=on and a realized machine");
+        return;
+    }
+    if (sscanf(value, "%u %u %15s", &x, &y, act) != 3 ||
+        (strcmp(act, "press") && strcmp(act, "release"))) {
+        error_setg(errp, "touch: expected '<x> <y> press|release'");
+        return;
+    }
+    if (strcmp(act, "press") && a7m4_cp_touch->down_unread) {
+        a7m4_cp_touch->release_pending = true;
+        a7m4_cp_touch->down = false;
+        a7m4_cp_touch->rx = x;
+        a7m4_cp_touch->ry = y;
+        error_printf("sony-a7m4-cp: touch %u,%u release deferred\n", x, y);
+        return;
+    }
+    a7m4_cp_touch_standin();
+    a7m4_touch_set_point(a7m4_cp_touch, x, y, !strcmp(act, "press"));
+    a7m4_cp_touch->down_unread = !strcmp(act, "press");
+    a7m4_cp_touch->down = a7m4_cp_touch->down_unread;
+    if (a7m4_cp_touch->down) {
+        timer_mod(a7m4_cp_touch->rep, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + A7M4_TOUCH_REPORT_NS);
+    }
+    a7m4_cp_touch->reads = 0;
+    a7m4_cp_touch->writes = 0;
+    if (a7m4_cp_touch_irq) {
+        qemu_irq_pulse(a7m4_cp_touch_irq);
+    }
+    error_printf("sony-a7m4-cp: touch %u,%u %s\n", x, y, act);
+}
+
+static bool sony_a7m4_cp_get_keys(Object *obj, Error **errp)
+{
+    return a7m4_cp_keys;
+}
+
+static void sony_a7m4_cp_set_keys(Object *obj, bool value, Error **errp)
+{
+    a7m4_cp_keys = value;
+}
+
+static char *sony_a7m4_cp_get_key(Object *obj, Error **errp)
+{
+    return g_strdup("");
+}
+
+static void sony_a7m4_cp_set_key(Object *obj, const char *value, Error **errp)
+{
+    g_auto(GStrv) f = g_strsplit_set(value, " ,", -1);
+    bool press;
+    size_t i;
+
+    if (!a7m4_cp_keys || !a7m4_cp_keys_gpio) {
+        error_setg(errp, "key needs cp-keys=on and a realized machine");
+        return;
+    }
+    if (g_strv_length(f) != 2 ||
+        (strcmp(f[1], "press") && strcmp(f[1], "release"))) {
+        error_setg(errp, "key: expected '<name> press|release'");
+        return;
+    }
+    press = !strcmp(f[1], "press");
+    for (i = 0; i < ARRAY_SIZE(a7m4_cp_key_names); i++) {
+        if (!strcmp(f[0], a7m4_cp_key_names[i].name)) {
+            qemu_set_irq(qdev_get_gpio_in(a7m4_cp_keys_gpio,
+                                          a7m4_cp_key_names[i].port * 32 + a7m4_cp_key_names[i].pin),
+                         press ? 0 : 1);
+            error_printf("sony-a7m4-cp: key %s %s -> GPIO %u.%u level %d\n", f[0], f[1],
+                         a7m4_cp_key_names[i].port, a7m4_cp_key_names[i].pin, press ? 0 : 1);
+            return;
+        }
+    }
+    for (i = 0; i < ARRAY_SIZE(a7m4_cp_front_names); i++) {
+        if (!strcmp(f[0], a7m4_cp_front_names[i].name)) {
+            unsigned lv = press ? a7m4_cp_front_names[i].pressed : !a7m4_cp_front_names[i].pressed;
+
+            a7m4_cp_front_word = (a7m4_cp_front_word & ~(1U << a7m4_cp_front_names[i].bit)) |
+                                 (lv << a7m4_cp_front_names[i].bit);
+            a7m4_cp_front_store();
+            error_printf("sony-a7m4-cp: key %s %s -> front word 0x%03x at 0x%llx "
+                         "(LOOKAHEAD)\n", f[0], f[1], a7m4_cp_front_word,
+                         (unsigned long long)A7M4_CP_FRONT_WORD_PA);
+            return;
+        }
+    }
+    error_setg(errp, "key: unknown CP key '%s'", f[0]);
+}
+
+static const char *a7m4_cp_keys_reset_high(void)
+{
+    return a7m4_cp_keys ? A7M4_CP_KEYS_RESET_HIGH : "";
+}
+
+static void a7m4_cp_init_peripherals(MemoryRegion *sysmem, DeviceState *gpio,
+                                     DeviceState *gic)
+{
+    a7m4_cp_keys_gpio = gpio;
+    if (!a7m4_cp_keys) {
+        return;
+    }
+    {
+        MemoryRegion *tpu = cp_create_regs(sysmem, "cp-tpu", 0xF100B000, 6 * 0x1000, false);
+        DeviceState *i2c = qdev_new("designware-i2c");
+        I2CSlave *ts;
+        I2CBus *bus;
+        unsigned a;
+
+        a7m4_cp_tpu = container_of(tpu, CpRegs, mr);
+        a7m4_cp_keys_gic = ARM_GIC_COMMON(gic);
+        a7m4_cp_touch_irq = qdev_get_gpio_in(gic, 0x134 - 32);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(i2c), &error_fatal);
+        sysbus_mmio_map_overlap(SYS_BUS_DEVICE(i2c), 0, 0xF1012000ULL, 2);
+        sysbus_connect_irq(SYS_BUS_DEVICE(i2c), 0, qdev_get_gpio_in(gic, 0x1AD - 32));
+        bus = I2C_BUS(qdev_get_child_bus(i2c, "i2c-bus"));
+        ts = i2c_slave_new(TYPE_A7M4_TOUCH, 0x38);
+        i2c_slave_realize_and_unref(ts, bus, &error_fatal);
+        ts = i2c_slave_new(TYPE_A7M4_TOUCH, 0x20);
+        i2c_slave_realize_and_unref(ts, bus, &error_fatal);
+        a7m4_cp_touch = A7M4_TOUCH(ts);
+        for (a = 0x08; a < 0x78; a++) {
+            if (a != 0x20 && a != 0x38) {
+                i2c_slave_realize_and_unref(i2c_slave_new(TYPE_A7M4_I2C_NACK, a), bus,
+                                            &error_fatal);
+            }
+        }
+        error_printf("sony-a7m4-cp: cp-keys: pbl_tpu 0xF100B000, i2c0 designware-i2c "
+                     "INTID 0x1AD with touch 0x20\n");
+    }
+}
+
+/* ---- sony-a7m4-cp machine subtype registration ---- */
+static void sony_a7m4_cp_class_init(ObjectClass *oc, const void *data)
+{
+    MachineClass *mc = MACHINE_CLASS(oc);
+
+    mc->desc = "Sony ILCE-7M4 / A7 IV (CXD90057) CP machine (sony-a6700-cp subtype)";
+
+    object_class_property_add_bool(oc, "cp-keys", sony_a7m4_cp_get_keys,
+                                   sony_a7m4_cp_set_keys);
+    object_class_property_set_description(oc, "cp-keys",
+                                          "[model] a7m4 M4: Backup map B GPIO key pins "
+                                          "(" A7M4_CP_KEYS_RESET_HIGH "), TPU jog, ADC, and "
+                                          "i2c0 touch 0x20 (default: off)");
+    object_class_property_add_str(oc, "adc", sony_a7m4_cp_get_adc, sony_a7m4_cp_set_adc);
+    object_class_property_set_description(oc, "adc",
+                                          "runtime (qom-set): '<unit> <port> <value>' sets a CP "
+                                          "pbl_adc result (mode dial, still/movie/S&Q collar)");
+    object_class_property_add_str(oc, "gic-enabled", sony_a7m4_cp_get_gic_enabled, NULL);
+    object_class_property_add(oc, "touch-int", "int32", sony_a7m4_cp_get_touch_int,
+                              sony_a7m4_cp_set_touch_int, NULL, NULL);
+    object_class_property_add_str(oc, "touch", sony_a7m4_cp_get_touch,
+                                  sony_a7m4_cp_set_touch);
+    object_class_property_set_description(oc, "touch",
+                                          "runtime (qom-set): '<x> <y> press|release' sets touch "
+                                          "point 0 of the i2c0 0x20 controller (needs cp-keys=on)");
+    object_class_property_add_str(oc, "jog", sony_a7m4_cp_get_jog, sony_a7m4_cp_set_jog);
+    object_class_property_set_description(oc, "jog",
+                                          "runtime (qom-set): '<ch> <delta>' adds delta to the "
+                                          "pbl_tpu channel counter 0xF100B014 + ch * 0x1000 "
+                                          "(needs cp-keys=on)");
+    object_class_property_add_str(oc, "key", sony_a7m4_cp_get_key, sony_a7m4_cp_set_key);
+    object_class_property_set_description(oc, "key",
+                                          "runtime (qom-set): '<name> press|release' for CP GPIO "
+                                          "keys and front-word CAkey stand-in (needs cp-keys=on)");
+    object_class_property_add_bool(oc, "cp-link-generic",
+                                   a7m4_cp_link_generic_get, a7m4_cp_link_generic_set);
+    object_class_property_set_description(oc, "cp-link-generic",
+                                          "[a7m4] address-translating DMAC list copier over cp-link "
+                                          "for the ILCE-7M4 ring geometry (default off)");
+}
+
+static const TypeInfo sony_a7m4_cp_machine_type = {
+    .name       = MACHINE_TYPE_NAME("sony-a7m4-cp"),
+    .parent     = TYPE_SONY_A6700_CP_MACHINE,
+    .class_init = sony_a7m4_cp_class_init,
+};
+
+static void sony_a7m4_cp_machine_register(void)
+{
+    type_register_static(&a7m4_touch_info);
+    type_register_static(&a7m4_nack_info);
+    type_register_static(&sony_a7m4_cp_machine_type);
+}
+
+type_init(sony_a7m4_cp_machine_register)
