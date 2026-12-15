@@ -108,9 +108,8 @@ python3 tools/emu.py start --name demo
 # Optional: --fast --inputs <dir> --sd1 <img1> --sd2 <img2> --cfx <img3> --web-port 8765 --restart
 
 # 2. Interact and inspect PNG screenshots (auto-waits for OSD update and outputs PNG path)
-python3 tools/emu.py key MENU            # open main menu directly from shooting preview
+python3 tools/emu.py key MENU
 python3 tools/emu.py key DOWN DOWN OK
-python3 tools/emu.py key PLAY            # enter playback mode
 python3 tools/emu.py dial FRONT+ 2       # FRONT+/-, REAR+/-, WHEEL+/-
 python3 tools/emu.py touch 360 240       # 0..719 x 0..479
 python3 tools/emu.py shot /tmp/osd.png   # capture PNG without sending input

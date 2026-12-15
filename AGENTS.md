@@ -26,8 +26,7 @@
 
 3. **Interact step-by-step and view the returned PNG** (1 to 2 seconds per turn):
    ```sh
-   python3 tools/emu.py key MENU            # open main menu directly from shooting preview
-   python3 tools/emu.py key PLAY            # auto-captures PNG and prints path and screen name
+   python3 tools/emu.py key MENU            # auto-captures PNG and prints path and screen name
    python3 tools/emu.py key DOWN DOWN OK    # send a sequence, capture PNG after final key
    python3 tools/emu.py dial FRONT+ 2       # FRONT+/-, REAR+/-, WHEEL+/-
    python3 tools/emu.py touch 360 240       # 0..719 x 0..479 controller coordinates
@@ -46,7 +45,6 @@
 
 ## Important Emulator Notes
 
-- **Opening Main Menu**: `MENU` opens the main menu directly from the shooting screen (`scr0132`) as well as from playback (`PLAY`).
 - **Available keys**:
   - AP: `OK` (`ENTER`), `UP`, `DOWN`, `LEFT`, `RIGHT`, `C1`, `MS_UP`, `MS_DOWN`, `MS_LEFT`, `MS_RIGHT`, `MS_PUSH`
   - CP: `MENU`, `PLAY`, `FN`, `REC`, `C2`, `C3`, `C4`
