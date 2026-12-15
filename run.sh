@@ -1,6 +1,9 @@
 #!/bin/sh
 # Boot the A7 IV kernel on the sony-a7m4 machine.
-# usage: run.sh [seconds] [outdir]     env: SMP (default 1), QEMU_EXTRA, MACHINE_OPTS (",k=v,...")
+# usage: run.sh [seconds] [outdir]
+#   env: SMP (default 1), QEMU_EXTRA, MACHINE_OPTS (",k=v,..."),
+#        SD1_IMG (Slot 1 SD, mmc1), SD2_IMG (Slot 2 SD, mmc0), CFX_IMG (Slot 1 CFexpress NVMe),
+#        PERSIST (persist eMMC writes), PERSIST_CARDS (persist SD/CFexpress writes)
 set -e
 HERE="$(cd "$(dirname "$0")" && pwd)"
 T="${1:-90}"; OUT="${2:-$HERE/runs/$(date +%Y%m%d-%H%M%S)}"
@@ -11,10 +14,25 @@ mkdir -p "$OUT"; cd "$OUT"
 sed 's/console=ttynull0/console=ttyAMA0,460800 earlycon=pl011,0xf1000000/' "$I/kemco.txt" | sed "${KEMCO_SED:-s/^//}" > kemco.emu.txt
 SMP="${SMP:-1}"
 ICOUNT=""; [ "$SMP" -gt 1 ] && [ -z "$NOICOUNT" ] && ICOUNT="-icount ${ICOUNT_SHIFT:-shift=1},sleep=off"
+CARD_SNAP="$([ -n "$PERSIST_CARDS" ] || echo ,snapshot=on)"
+MOPTS="${MACHINE_OPTS}"
 set --
 [ -f "$I/av-cam.bin" ] && set -- "$@" -device loader,file="$I/av-cam.bin",addr=0x401000000,force-raw=on
 [ -f "$I/Backup.bin" ] && set -- "$@" -device loader,file="$I/Backup.bin",addr=0x404000000,force-raw=on
-[ -f "$I/emmc.img" ] && set -- "$@" -drive if=sd,format=raw,file="$I/emmc.img"$([ -n "$PERSIST" ] || echo ,snapshot=on)
+[ -f "$I/emmc.img" ] && set -- "$@" -drive if=sd,index=0,format=raw,file="$I/emmc.img"$([ -n "$PERSIST" ] || echo ,snapshot=on)
+if [ -n "$SD2_IMG" ]; then
+  set -- "$@" -drive if=sd,index=1,format=raw,file="$SD2_IMG""$CARD_SNAP"
+  case "$MOPTS" in *sd-slots=*) ;; *) MOPTS="${MOPTS},sd-slots=on" ;; esac
+fi
+if [ -n "$SD1_IMG" ]; then
+  set -- "$@" -drive if=sd,index=2,format=raw,file="$SD1_IMG""$CARD_SNAP"
+  case "$MOPTS" in *sd-slots=*) ;; *) MOPTS="${MOPTS},sd-slots=on" ;; esac
+fi
+if [ -n "$CFX_IMG" ]; then
+  set -- "$@" -drive if=none,id=cfx,format=raw,file="$CFX_IMG""$CARD_SNAP" \
+    -device nvme,bus=pcie-m0,addr=0,drive=cfx,serial=A7M4CFX0,x-msi-only=on
+  case "$MOPTS" in *pcie-m0=*) ;; *) MOPTS="${MOPTS},pcie-m0=on" ;; esac
+fi
 python3 -c "import subprocess,sys,time
 p=subprocess.Popen(sys.argv[2:]); end=time.time()+float(sys.argv[1]); hit=None
 while p.poll() is None and time.time()<end:
@@ -22,8 +40,8 @@ while p.poll() is None and time.time()<end:
     try: tail=open('uart0.log','rb').read()[-4096:]
     except OSError: continue
     if b'end of page' in tail or b'Exception Syndrome' in tail or b'Kernel panic' in tail: hit=time.time()
-    if hit and time.time()-hit>2 and not __import__("os").environ.get("KEEP_ON_CRASH"): break
-p.kill(); p.wait()" "$T" "$Q" -M "sony-a7m4${MACHINE_OPTS}" -smp "$SMP" -m 4G -display none -no-reboot \
+    if hit and time.time()-hit>2 and not __import__(\"os\").environ.get(\"KEEP_ON_CRASH\"): break
+p.kill(); p.wait()" "$T" "$Q" -M "sony-a7m4${MOPTS}" -smp "$SMP" -m 4G -display none -no-reboot \
   -chardev socket,id=s0,path=$OUT/console.sock,server=on,wait=off,logfile=uart0.log -serial chardev:s0 \
   -monitor unix:$OUT/monitor.sock,server=on,wait=off \
   -kernel "$I/vmlinux.bin" -dtb "$I/cxd90057.dtb" \

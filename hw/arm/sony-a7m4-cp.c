@@ -22,6 +22,16 @@ static CpRegs *a7m4_cp_tpu;
 static GICState *a7m4_cp_keys_gic;
 static int a7m4_cp_touch_int = -1;
 static qemu_irq a7m4_cp_touch_irq;
+static uint16_t a7m4_cp_adc_val[2][12];
+static bool a7m4_cp_adc_inited;
+
+static uint16_t a7m4_cp_adc_level_get(unsigned u, unsigned p)
+{
+    if (!a7m4_cp_adc_inited) {
+        return CP_ADC_RELEASED;
+    }
+    return (u < 2 && p < 12) ? a7m4_cp_adc_val[u][p] : CP_ADC_RELEASED;
+}
 
 /*
  * FocalTech-style touch controller at 0x20 on CP i2c0 (0xF1012000, INTID 0x1AD).
@@ -547,6 +557,18 @@ static void sony_a7m4_cp_set_adc(Object *obj, const char *value, Error **errp)
         error_setg(errp, "adc: expected '<unit 0..1> <port 0..11> <0..0x3ff>' (cp-keys=on)");
         return;
     }
+    if (!a7m4_cp_adc_inited) {
+        for (unsigned uu = 0; uu < 2; uu++) {
+            for (unsigned pp = 0; pp < 12; pp++) {
+                a7m4_cp_adc_val[uu][pp] = CP_ADC_RELEASED;
+            }
+        }
+        a7m4_cp_adc_inited = true;
+    }
+    a7m4_cp_adc_val[unit][port] = (uint16_t)v;
+    if (cp_adc) {
+        cp_adc->result[unit][port] = (uint16_t)v;
+    }
     le = cpu_to_le32(v);
     address_space_write(&address_space_memory, 0xF1040000ULL + unit * 0x1000 + 0x14 + 4 * port,
                         MEMTXATTRS_UNSPECIFIED, &le, 4);
@@ -665,12 +687,14 @@ static void a7m4_cp_init_peripherals(MemoryRegion *sysmem, DeviceState *gpio,
         return;
     }
     {
-        MemoryRegion *tpu = cp_create_regs(sysmem, "cp-tpu", 0xF100B000, 6 * 0x1000, false);
+        MemoryRegion *tpu = cp_create_regs(sysmem, "a7m4-cp-tpu", 0xF100B000, 6 * 0x1000, false);
         DeviceState *i2c = qdev_new("designware-i2c");
         I2CSlave *ts;
         I2CBus *bus;
         unsigned a;
 
+        memory_region_del_subregion(sysmem, tpu);
+        memory_region_add_subregion_overlap(sysmem, 0xF100B000, tpu, 2);
         a7m4_cp_tpu = container_of(tpu, CpRegs, mr);
         a7m4_cp_keys_gic = ARM_GIC_COMMON(gic);
         a7m4_cp_touch_irq = qdev_get_gpio_in(gic, 0x134 - 32);

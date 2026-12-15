@@ -1,7 +1,7 @@
 diff -ruN a/hw/arm/sony-a6700-cp.c b/hw/arm/sony-a6700-cp.c
---- a/hw/arm/sony-a6700-cp.c	2026-12-15 18:13:03
-+++ b/hw/arm/sony-a6700-cp.c	2026-12-15 18:13:03
-@@ -47,7 +47,9 @@
+--- a/hw/arm/sony-a6700-cp.c	2026-12-14 00:36:42
++++ b/hw/arm/sony-a6700-cp.c	2026-12-15 18:39:37
+@@ -48,7 +48,9 @@
  #include "qemu/rcu.h"
  #include "hw/char/pl011.h"
  #include "hw/intc/arm_gic.h"
@@ -11,7 +11,24 @@ diff -ruN a/hw/arm/sony-a6700-cp.c b/hw/arm/sony-a6700-cp.c
  #include "target/arm/cpu.h"
  #include "target/arm/gtimer.h"
  #include "target/arm/cpregs.h"
-@@ -4111,6 +4113,16 @@
+@@ -4372,13 +4374,15 @@
+     qemu_set_irq(m->irq[u], m->done[u] && (m->regs[u]->r[0x0C >> 2] & BIT(8)));
+ }
+ 
++static uint16_t a7m4_cp_adc_level_get(unsigned u, unsigned p);
++
+ static void cp_adc_latch(CpAdc *m, unsigned u)
+ {
+     uint32_t mask = m->regs[u]->r[0] & 0xFFF;
+ 
+     for (unsigned p = 0; p < CP_ADC_NPORT; p++) {
+         if (mask & BIT(p)) {
+-            m->result[u][p] = CP_ADC_RELEASED;      /* [A] released, no key injected */
++            m->result[u][p] = a7m4_cp_adc_level_get(u, p);
+         }
+     }
+ }
+@@ -5825,6 +5829,16 @@
  static bool cp_peer_pull_try(CpDmac *s, unsigned q, uint64_t llp,
                               const char *plan_reason);
  
@@ -28,7 +45,7 @@ diff -ruN a/hw/arm/sony-a6700-cp.c b/hw/arm/sony-a6700-cp.c
  static void cp_dmac_issue(CpDmac *s, unsigned bank, uint32_t q)
  {
      CpDmacCopy copies[CP_DMAC_LIST_CAP];
-@@ -4149,6 +4161,10 @@
+@@ -5863,6 +5877,10 @@
          return;
      }
      llp = s->slot[bank][q][7] | (uint64_t)s->slot[bank][q][8] << 32;
@@ -39,7 +56,7 @@ diff -ruN a/hw/arm/sony-a6700-cp.c b/hw/arm/sony-a6700-cp.c
      cp_dmac_log("issue bank %c q %u", bank ? 'B' : 'A', q);
      reason = cp_dmac_plan(s, bank, llp, copies, &ncopies);
      if (reason && bank == 1 && cp_peer_pull.on &&
-@@ -4678,6 +4694,9 @@
+@@ -6392,6 +6410,9 @@
      MemoryRegion *mr;
      hwaddr xaddr, xlen = len[0];
  
@@ -49,7 +66,7 @@ diff -ruN a/hw/arm/sony-a6700-cp.c b/hw/arm/sony-a6700-cp.c
      if (!cp_link_dram.on) {
          cp_link_fail(l, "WRITE space CP_DRAM while cp-link-dram-write is off");
          return false;
-@@ -4873,6 +4892,9 @@
+@@ -6587,6 +6608,9 @@
      }
      pa = ldq_le_p(p + 8);
      len = ldl_le_p(p + 16);
@@ -59,7 +76,7 @@ diff -ruN a/hw/arm/sony-a6700-cp.c b/hw/arm/sony-a6700-cp.c
      if (space != CP_LINK_SPACE_CP_RING && space != CP_LINK_SPACE_CP_POOL) {
          cp_link_failf(l, "READ_REQ space %u is neither CP_RING nor CP_POOL",
                        space);
-@@ -5243,6 +5265,10 @@
+@@ -6957,6 +6981,10 @@
          cp_link_serve_read(l, p, plen);
          return;
      case CP_LINK_F_READ_RESP:
@@ -70,21 +87,16 @@ diff -ruN a/hw/arm/sony-a6700-cp.c b/hw/arm/sony-a6700-cp.c
          if (cp_peer_pull.on) {
              cp_peer_pull_resp(l, p, plen);
              return;
-@@ -6823,16 +6849,20 @@
-          * reset-high list: E9428 [A] Adam BOOT_ERR P9.4 (active low [I]) reads 1 from reset (no
-          * error); E9772 lens detect P17.21 reads 1 from reset (empty mount).
-          */
--        g_autofree char *high = g_strdup_printf("%s%s%s", s->adam_stub ? "9.4" : "",
--                                                s->adam_stub && cp_lens_detect_open ? "," : "",
--                                                cp_lens_detect_open ?
--                                                CP_LENS_DETECT_RESET_HIGH : "");
+@@ -8785,12 +8813,19 @@
+             g_free(high);
+             high = with_req;
+         }
 +        const char *kh = a7m4_cp_keys_reset_high();
-+        g_autofree char *high0 = g_strdup_printf("%s%s%s", s->adam_stub ? "9.4" : "",
-+                                                 s->adam_stub && cp_lens_detect_open ? "," : "",
-+                                                 cp_lens_detect_open ?
-+                                                 CP_LENS_DETECT_RESET_HIGH : "");
-+        g_autofree char *high = g_strdup_printf("%s%s%s", high0,
-+                                                *high0 && *kh ? "," : "", kh);
++        if (*kh) {
++            char *with_keys = g_strdup_printf("%s%s%s", high, *high ? "," : "", kh);
++            g_free(high);
++            high = with_keys;
++        }
          if (*high) {
              qdev_prop_set_string(gpio, "reset-high", high);
          }
@@ -92,27 +104,48 @@ diff -ruN a/hw/arm/sony-a6700-cp.c b/hw/arm/sony-a6700-cp.c
      sysbus_realize_and_unref(SYS_BUS_DEVICE(gpio), &error_fatal);
      sysbus_mmio_map(SYS_BUS_DEVICE(gpio), 0, 0xF101D000ULL);
 +    a7m4_cp_init_peripherals(sysmem, gpio, gic);
-     if (s->adam_stub) {
-         if (!s->ospi_model || !s->ospi_flash || !s->dma330) {
-             error_report("sony-a6700-cp: adam-stub=on needs cp-ospi-model=on, "
-@@ -8566,3 +8596,5 @@
+     if (s->spi0_slave) {
+         cp_create_spi0(s, gpio);
+     }
+@@ -11011,3 +11046,5 @@
  }
  
  type_init(sony_a6700_cp_machine_register)
 +
 +#include "sony-a7m4-cp.c"
 diff -ruN a/hw/arm/sony-a6700.c b/hw/arm/sony-a6700.c
---- a/hw/arm/sony-a6700.c	2026-12-15 18:13:03
-+++ b/hw/arm/sony-a6700.c	2026-12-15 18:13:03
-@@ -33,6 +33,7 @@
- #include "hw/misc/unimp.h"
+--- a/hw/arm/sony-a6700.c	2026-12-14 00:36:42
++++ b/hw/arm/sony-a6700.c	2026-12-15 18:39:37
+@@ -36,6 +36,11 @@
  #include "hw/qdev-properties.h"
+ #include "hw/qdev-properties-system.h"
  #include "hw/sysbus.h"
 +#include "hw/i2c/i2c.h"
++#include "hw/pci/pci.h"
++#include "hw/pci/pci_bus.h"
++#include "hw/pci/pci_host.h"
++#include "hw/pci/msi.h"
  #include "migration/vmstate.h"
  #include "migration/blocker.h"
  #include "migration/qemu-file-types.h"
-@@ -715,6 +716,8 @@
+@@ -1454,6 +1459,8 @@
+     return word < 0x800;             /* CLKSEL, RESET and the [A] gate banks */
+ }
+ 
++static void a7m4_scu_read_hook(A6700Regs *s, hwaddr abs, uint32_t *v);
++
+ static uint32_t a6700_regs_word(A6700Regs *s, hwaddr off)
+ {
+     uint32_t v = s->r[off >> 2];
+@@ -1475,6 +1482,7 @@
+                           a6700_sd_detect_reads, v);
+         }
+     }
++    a7m4_scu_read_hook(s, abs, &v);
+     if (abs == A6700_CRYPT_EMMC_BASE + 4) {
+         /*
+          * crypt-emmc.ko status: it requires bits 18 and 20 set after programming the
+@@ -1895,6 +1903,8 @@
      return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
  }
  
@@ -121,7 +154,7 @@ diff -ruN a/hw/arm/sony-a6700.c b/hw/arm/sony-a6700.c
  static void a6700_regs_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
  {
      A6700Regs *s = opaque;
-@@ -860,11 +863,13 @@
+@@ -2073,11 +2083,13 @@
              s->r[word >> 2] = v;
              break;
          default:
@@ -132,10 +165,10 @@ diff -ruN a/hw/arm/sony-a6700.c b/hw/arm/sony-a6700.c
          s->r[word >> 2] = v;
      }
 +    a7m4_scu_write_hook(s, word, v, false);
-     if (s->crypt_window) {
-         if (word == 0x00) {
-             a6700_crypt_window_arm(s->crypt_window, s->r[0]);
-@@ -2691,6 +2696,8 @@
+     if (s->base == A6700_SCU_BASE && a6700_spi0_dev && (word == 0xF1C || word == 0xF20)) {
+         /*
+          * E6700003 spi0-link: CP_RESET (+0xF1C) / CP_BOOTMODE (+0xF20). [O] a6700 writer: the 2.00
+@@ -3919,6 +3931,8 @@
   * One snapshot: read the latched window, hash it, report its statistics, write the
   * raw dump and then the JSON receipt (so a receipt always names an existing raw).
   */
@@ -144,7 +177,7 @@ diff -ruN a/hw/arm/sony-a6700.c b/hw/arm/sony-a6700.c
  static void a6700_scanout_snapshot(A6700Scanout *tap, int idx, unsigned gpe,
                                     uint64_t draw_count, uint32_t op,
                                     const char *kind, uint32_t dst, uint32_t w,
-@@ -3061,6 +3068,7 @@
+@@ -4325,6 +4339,7 @@
                           "later draws are counted but not written\n",
                           tap->max_frames);
          }
@@ -152,7 +185,7 @@ diff -ruN a/hw/arm/sony-a6700.c b/hw/arm/sony-a6700.c
          return;
      }
      a6700_scanout_snapshot(tap, idx, gpe, draw_count, op, kind, dst, w, h,
-@@ -14228,6 +14236,18 @@
+@@ -15761,6 +15776,18 @@
   * the LOW/HIGH tail/flag word of one of the four AP ring pages, inside the
   * first MiB of AP DRAM); nothing is written when any part is refused.
   */
@@ -171,7 +204,7 @@ diff -ruN a/hw/arm/sony-a6700.c b/hw/arm/sony-a6700.c
  static bool a6700_link_apply_write(A6700LinkChardev *l, unsigned space,
                                     const uint8_t *p, size_t plen)
  {
-@@ -14277,6 +14297,9 @@
+@@ -15810,6 +15837,9 @@
          a6700_link_fail(l, "WRITE into a non-AP space is refused");
          return false;
      }
@@ -181,7 +214,7 @@ diff -ruN a/hw/arm/sony-a6700.c b/hw/arm/sony-a6700.c
      for (i = 0; i < n; i++) {
          unsigned pg;
          uint32_t woff;
-@@ -14519,6 +14542,9 @@
+@@ -16052,6 +16082,9 @@
          a6700_link_apply_write(l, p[0], p, plen);
          return;
      case A6700_LINK_F_READ_REQ:
@@ -191,7 +224,7 @@ diff -ruN a/hw/arm/sony-a6700.c b/hw/arm/sony-a6700.c
          if (a6700_serve_pull.on && plen == A6700_LINK_READ_REQ_SIZE &&
              p[4] == A6700_LINK_SPACE_AP_DRAM) {
              if (p[5] || p[6] || p[7] || ldl_le_p(p + 20) != 0 ||
-@@ -14749,7 +14775,8 @@
+@@ -16292,7 +16325,8 @@
      }
      if (space != A6700_LINK_SPACE_CP_RING &&
          space != A6700_LINK_SPACE_CP_POOL &&
@@ -201,7 +234,7 @@ diff -ruN a/hw/arm/sony-a6700.c b/hw/arm/sony-a6700.c
          error_printf("a6700-cp-link: outbound write to space %u is not a "
                       "peer space; refused\n", space);
          return false;
-@@ -14836,7 +14863,8 @@
+@@ -16379,7 +16413,8 @@
      uint8_t body[A6700_LINK_READ_REQ_SIZE];
  
      if (space != A6700_LINK_SPACE_CP_RING &&
@@ -211,7 +244,7 @@ diff -ruN a/hw/arm/sony-a6700.c b/hw/arm/sony-a6700.c
          error_printf("a6700-cp-link: READ_REQ space %u is not a peer space; "
                       "refused\n", space);
          return false;
-@@ -15484,6 +15512,9 @@
+@@ -17031,6 +17066,9 @@
                                    "the cp-link peer is not ready", e, n);
          return false;
      }
@@ -221,7 +254,7 @@ diff -ruN a/hw/arm/sony-a6700.c b/hw/arm/sony-a6700.c
      if (a6700_icdt_dma_on && bank == 0 && q == A6700_ICDT_QUEUE &&
          cmd == A6700_PCIEDMA_CMD_LIST) {
          /* E9594: the AP -> CP icdt list; every other (bank, q, cmd) keeps the refusal below */
-@@ -15702,6 +15733,10 @@
+@@ -17286,6 +17324,10 @@
  {
      unsigned q;
  
@@ -232,8 +265,8 @@ diff -ruN a/hw/arm/sony-a6700.c b/hw/arm/sony-a6700.c
      if (!s->link_pull.used) {
          error_printf("a6700-pciedma: READ_RESP id %u with no pull "
                       "outstanding; ignored\n", id);
-@@ -18005,6 +18040,11 @@
-     ((SonyA6700MachineState *)obj)->cp_osd_bound = value;
+@@ -20393,6 +20435,11 @@
+                  a6700_darwin_link, A6700_SIO0_GIC_INPUT);
  }
  
 +static void a7m4_ap_init_peripherals(SonyA6700MachineState *ms,
@@ -244,15 +277,15 @@ diff -ruN a/hw/arm/sony-a6700.c b/hw/arm/sony-a6700.c
  static void sony_a6700_init(MachineState *machine)
  {
      SonyA6700MachineState *ms = (SonyA6700MachineState *)machine;
-@@ -19150,6 +19190,7 @@
-                      "SCU RAM value");
+@@ -21880,6 +21927,7 @@
+     } else {
+         a6700_load_boot(machine);
      }
- 
 +    a7m4_ap_init_peripherals(ms, sysmem, gic, dma);
-     a6700_load_boot(machine);
      a6700_timebase_start(&ms->tb, "sony-a6700");
      a6700_runctl_start(&ms->rc, "sony-a6700");
-@@ -20337,3 +20378,5 @@
+ }
+@@ -23284,3 +23332,5 @@
  }
  
  type_init(sony_a6700_machine_register)

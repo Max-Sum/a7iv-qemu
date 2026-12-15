@@ -9,12 +9,36 @@
  *   - Live scanout console blit after frame file limit
  *   - Generic PCIe DMA cp-link copier (cp-link-generic) for A7 IV ring geometry
  *   - SDIO Wi-Fi host stand-in (sdio-host, 0xF10D8000, SPI 178)
+ *   - Dual UHS-I / SSR SD slots (sd-slots: mmc0 0xF10D2000 SPI 180, mmc1 0xF10D4000 SPI 182)
+ *   - DesignWare PCIe RC + MSI controller for CFexpress Type A (pcie-m0) and pcie-n
  *   - DesignWare I2C0/I2C1 (dw-i2c, 0xF1012000/0xF1013000, SPI 216/217) + I2C probe
  *   - AP pbl_tpu rear dial counter (jog ch 4, 0xF100B000)
  *   - A7 IV Backup.bin map A joystick keys + runtime HMP `key` property
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
+
+/* ---- SCU read/write hooks (card detect + upm.ko DFS handshake) ---- */
+static bool a7m4_sd_slots;
+static bool a7m4_sd_inserted[2];
+
+static void a7m4_scu_read_hook(A6700Regs *s, hwaddr abs, uint32_t *v)
+{
+    if (a7m4_sd_slots && abs == A6700_SCU_MEDIA_DETECT) {
+        /*
+         * Dual-slot SD card detect in SCU 0xF1388F44 (active low, ported from sony-fx2):
+         *   bit 24 = mmc0 / Slot 2 CD (0 = inserted, 1 = empty), bit 25 = mmc0 WP (0 = rw)
+         *   bit 26 = mmc1 / Slot 1 CD (0 = inserted, 1 = empty), bit 27 = mmc1 WP (0 = rw)
+         */
+        *v &= ~(BIT(24) | BIT(25) | BIT(26) | BIT(27));
+        if (!a7m4_sd_inserted[0]) {
+            *v |= BIT(24);
+        }
+        if (!a7m4_sd_inserted[1]) {
+            *v |= BIT(26);
+        }
+    }
+}
 
 /* ---- SCU DFS handshake (upm.ko 0xabf0) ---- */
 static void a7m4_scu_write_hook(A6700Regs *s, hwaddr word, uint32_t v, bool is_default)
@@ -340,8 +364,40 @@ static const TypeInfo a7m4_i2c_probe_info = {
 static bool a7m4_sdio_host;
 static bool a7m4_dw_i2c;
 static bool a7m4_dw_i2c_probe;
+static bool a7m4_pcie_m0;
+static bool a7m4_pcie_n;
 static DeviceState *a7m4_dw_i2c_dev[2];
 static A6700Regs *a7m4_ap_tpu;
+
+static bool sony_a7m4_get_sd_slots(Object *obj, Error **errp)
+{
+    return a7m4_sd_slots;
+}
+
+static void sony_a7m4_set_sd_slots(Object *obj, bool value, Error **errp)
+{
+    a7m4_sd_slots = value;
+}
+
+static bool sony_a7m4_get_pcie_m0(Object *obj, Error **errp)
+{
+    return a7m4_pcie_m0;
+}
+
+static void sony_a7m4_set_pcie_m0(Object *obj, bool value, Error **errp)
+{
+    a7m4_pcie_m0 = value;
+}
+
+static bool sony_a7m4_get_pcie_n(Object *obj, Error **errp)
+{
+    return a7m4_pcie_n;
+}
+
+static void sony_a7m4_set_pcie_n(Object *obj, bool value, Error **errp)
+{
+    a7m4_pcie_n = value;
+}
 
 static bool sony_a7m4_get_sdio_host(Object *obj, Error **errp)
 {
@@ -542,11 +598,436 @@ static void sony_a7m4_set_key(Object *obj, const char *value, Error **errp)
     a7m4_ap_key_apply(ms, &e, ++no, e.t_ns);
 }
 
+/*
+ * ---- DesignWare PCIe RC + MSI controller (ported from sony-fx2, PR #8) ----
+ * A7 IV DTB (inputs/cxd90057.dtb) and camera dmesg/proc_interrupts match FX2:
+ *   - pcie_m0 (CFexpress Type A, Slot 1): DBI 0xF6800000/0x380000, cfg 0xC8010000/0x20000,
+ *     PHY link 0xF11601B8 (bit 1), SPI 0xA8 (INTID 200), domain 0001:00, plain MSI.
+ *   - pcie_n: DBI 0xF6400000/0x380000, cfg 0xC0000000/0x20000,
+ *     PHY link 0xF11201B8 (bit 1), SPI 0xAE (INTID 206), domain 0004:00.
+ */
+typedef struct A7m4PcieParams {
+    const char *name;
+    const char *bus;
+    const char *path;
+    hwaddr dbi, dbi_size;
+    hwaddr cfg, cfg_size;
+    hwaddr phy_link;
+    int spi;
+    bool msi;
+} A7m4PcieParams;
+
+static const A7m4PcieParams a7m4_pcie_n_params = {
+    "a7m4-pcie-n", "pcie-n", "0004:00", 0xF6400000ULL, 0x380000, 0xC0000000ULL, 0x20000,
+    0xF11201B8ULL, 0xae, false,
+};
+
+static const A7m4PcieParams a7m4_pcie_m0_params = {
+    "a7m4-pcie-m0", "pcie-m0", "0001:00", 0xF6800000ULL, 0x380000, 0xC8010000ULL, 0x20000,
+    0xF11601B8ULL, 0xa8, true,
+};
+
+#define TYPE_A7M4_PCIE       "a7m4-pcie"
+#define A7M4_PCIE_MSI_ADDR_LO 0x820
+#define A7M4_PCIE_MSI_ADDR_HI 0x824
+#define A7M4_PCIE_MSI_ENABLE  0x828
+#define A7M4_PCIE_MSI_MASK    0x82c
+#define A7M4_PCIE_MSI_STATUS  0x830
+
+typedef struct A7m4PcieState {
+    PCIHostState parent_obj;
+    const A7m4PcieParams *p;
+    MemoryRegion dbi, cfg, io, msi_trap;
+    uint8_t own[0x1000];
+    uint32_t viewport;
+    uint32_t atu[8][7];        /* ctrl1 ctrl2 lbase ubase limit ltarget utarget */
+    qemu_irq irq;
+    int level[4];
+    uint32_t msi_status;
+    bool msi_warned;
+} A7m4PcieState;
+
+OBJECT_DECLARE_SIMPLE_TYPE(A7m4PcieState, A7M4_PCIE)
+
+static uint64_t a7m4_le_get(const uint8_t *p, unsigned size)
+{
+    uint64_t v = 0;
+
+    for (unsigned i = 0; i < size; i++) {
+        v |= (uint64_t)p[i] << (8 * i);
+    }
+    return v;
+}
+
+static void a7m4_le_put(uint8_t *p, uint64_t v, unsigned size)
+{
+    for (unsigned i = 0; i < size; i++) {
+        p[i] = v >> (8 * i);
+    }
+}
+
+static void a7m4_pcie_update_irq(A7m4PcieState *s)
+{
+    uint32_t mask = a7m4_le_get(&s->own[A7M4_PCIE_MSI_MASK], 4);
+
+    qemu_set_irq(s->irq, s->level[0] | s->level[1] | s->level[2] | s->level[3] |
+                 !!(s->msi_status & ~mask));
+}
+
+static void a7m4_pcie_msi_trap_write(void *opaque, hwaddr off, uint64_t val,
+                                     unsigned size)
+{
+    A7m4PcieState *s = opaque;
+    uint32_t bit = 1u << (val & 31);
+    uint32_t enable = a7m4_le_get(&s->own[A7M4_PCIE_MSI_ENABLE], 4);
+
+    if (val >= 32) {
+        qemu_log_mask(LOG_GUEST_ERROR, "%s: msi data 0x%" PRIx64 " >= 32 dropped\n",
+                      s->p->name, val);
+        return;
+    }
+    qemu_log_mask(LOG_UNIMP, "%s: msi write data 0x%" PRIx64 " (enable 0x%x mask 0x%x)\n",
+                  s->p->name, val, enable,
+                  (uint32_t)a7m4_le_get(&s->own[A7M4_PCIE_MSI_MASK], 4));
+    if (!(enable & bit) && !s->msi_warned) {
+        s->msi_warned = true;
+        qemu_log_mask(LOG_GUEST_ERROR, "%s: msi vector %u with enable (0x828) bit clear\n",
+                      s->p->name, (unsigned)(val & 31));
+    }
+    s->msi_status |= bit & enable;
+    a7m4_pcie_update_irq(s);
+}
+
+static uint64_t a7m4_pcie_msi_trap_read(void *opaque, hwaddr off, unsigned size)
+{
+    return 0;
+}
+
+static const MemoryRegionOps a7m4_pcie_msi_trap_ops = {
+    .read = a7m4_pcie_msi_trap_read,
+    .write = a7m4_pcie_msi_trap_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static void a7m4_pcie_msi_remap(A7m4PcieState *s)
+{
+    uint64_t base = a7m4_le_get(&s->own[A7M4_PCIE_MSI_ADDR_LO], 4) |
+                    a7m4_le_get(&s->own[A7M4_PCIE_MSI_ADDR_HI], 4) << 32;
+    uint32_t enable = a7m4_le_get(&s->own[A7M4_PCIE_MSI_ENABLE], 4);
+
+    memory_region_set_address(&s->msi_trap, base);
+    memory_region_set_enabled(&s->msi_trap, base != 0 && enable != 0);
+}
+
+static uint64_t a7m4_pcie_dbi_read(void *opaque, hwaddr off, unsigned size)
+{
+    A7m4PcieState *s = opaque;
+
+    if (off == 0x72c) {
+        return 0x10;
+    }
+    if (off == 0x900) {
+        return s->viewport;
+    }
+    if (off >= 0x904 && off < 0x920 && size == 4) {
+        return s->atu[s->viewport & 7][(off - 0x904) / 4];
+    }
+    if ((off >= 0x10 && off < 0x18) || (off >= 0x38 && off < 0x3c)) {
+        return 0;
+    }
+    if (s->p->msi && off == A7M4_PCIE_MSI_STATUS && size == 4) {
+        if (s->msi_status) {
+            qemu_log_mask(LOG_UNIMP, "%s: msi status read 0x%x\n", s->p->name,
+                          s->msi_status);
+        }
+        return s->msi_status;
+    }
+    if (off + size <= sizeof(s->own)) {
+        return a7m4_le_get(&s->own[off], size);
+    }
+    qemu_log_mask(LOG_UNIMP, "%s: dbi read 0x%" HWADDR_PRIx "\n", s->p->name, off);
+    return 0;
+}
+
+static void a7m4_pcie_dbi_write(void *opaque, hwaddr off, uint64_t val,
+                                unsigned size)
+{
+    A7m4PcieState *s = opaque;
+
+    if (off == 0x900) {
+        s->viewport = val;
+    } else if (off >= 0x104 && off < 0x108) {
+        /* error status, write-1-to-clear: nothing is ever latched, so it stays 0 */
+    } else if (off >= 0x904 && off < 0x920 && size == 4) {
+        s->atu[s->viewport & 7][(off - 0x904) / 4] = val;
+    } else if (s->p->msi && off == A7M4_PCIE_MSI_STATUS && size == 4) {
+        qemu_log_mask(LOG_UNIMP, "%s: msi status write 0x%" PRIx64 "\n", s->p->name,
+                      val);
+        s->msi_status &= ~val;
+        a7m4_pcie_update_irq(s);
+    } else if (off + size <= sizeof(s->own)) {
+        a7m4_le_put(&s->own[off], val, size);
+        if (s->p->msi && off >= A7M4_PCIE_MSI_ADDR_LO &&
+            off < A7M4_PCIE_MSI_MASK + 4) {
+            qemu_log_mask(LOG_UNIMP, "%s: msi reg 0x%" HWADDR_PRIx " = 0x%" PRIx64 "\n",
+                          s->p->name, off, val);
+            a7m4_pcie_msi_remap(s);
+            a7m4_pcie_update_irq(s);
+        }
+    } else {
+        qemu_log_mask(LOG_UNIMP, "%s: dbi write 0x%" HWADDR_PRIx " = 0x%" PRIx64 "\n",
+                      s->p->name, off, val);
+    }
+}
+
+static const MemoryRegionOps a7m4_pcie_dbi_ops = {
+    .read = a7m4_pcie_dbi_read,
+    .write = a7m4_pcie_dbi_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static PCIDevice *a7m4_pcie_cfg_target(A7m4PcieState *s, hwaddr off, uint32_t *reg)
+{
+    hwaddr cpu = s->p->cfg + off;
+
+    for (int i = 0; i < 8; i++) {
+        uint32_t *r = s->atu[i];
+        uint64_t base = r[2] | (uint64_t)r[3] << 32;
+        uint64_t limit = r[4] | (uint64_t)r[3] << 32;
+        unsigned type = r[0] & 0x1f;
+
+        if ((r[1] & (1u << 31)) && (type == 4 || type == 5) &&
+            cpu >= base && cpu <= limit) {
+            unsigned bus = r[5] >> 24, devfn = (r[5] >> 16) & 0xff;
+
+            *reg = cpu - base;
+            if (bus == s->own[PCI_SECONDARY_BUS] && devfn == 0) {
+                return pci_find_device(s->parent_obj.bus, 0, 0);
+            }
+            qemu_log_mask(LOG_GUEST_ERROR, "%s: config bus %u devfn 0x%x reg 0x%x: "
+                          "no device (secondary bus %u)\n", s->p->name, bus, devfn,
+                          *reg, s->own[PCI_SECONDARY_BUS]);
+            return NULL;
+        }
+    }
+    qemu_log_mask(LOG_GUEST_ERROR, "%s: config access 0x%" HWADDR_PRIx
+                  " with no CFG iATU region\n", s->p->name, off);
+    return NULL;
+}
+
+static uint64_t a7m4_pcie_cfg_read(void *opaque, hwaddr off, unsigned size)
+{
+    uint32_t reg;
+    PCIDevice *d = a7m4_pcie_cfg_target(opaque, off, &reg);
+
+    if (!d) {
+        return size == 4 ? 0xffffffffu : (1u << (8 * size)) - 1;
+    }
+    return pci_host_config_read_common(d, reg, pci_config_size(d), size);
+}
+
+static void a7m4_pcie_cfg_write(void *opaque, hwaddr off, uint64_t val,
+                                unsigned size)
+{
+    uint32_t reg;
+    PCIDevice *d = a7m4_pcie_cfg_target(opaque, off, &reg);
+
+    if (d) {
+        pci_host_config_write_common(d, reg, pci_config_size(d), val, size);
+    }
+}
+
+static const MemoryRegionOps a7m4_pcie_cfg_ops = {
+    .read = a7m4_pcie_cfg_read,
+    .write = a7m4_pcie_cfg_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static void a7m4_pcie_set_irq(void *opaque, int pin, int level)
+{
+    A7m4PcieState *s = opaque;
+
+    s->level[pin] = level;
+    a7m4_pcie_update_irq(s);
+}
+
+static int a7m4_pcie_map_irq(PCIDevice *d, int pin)
+{
+    return pin;
+}
+
+static const char *a7m4_pcie_root_bus_path(PCIHostState *h, PCIBus *rootbus)
+{
+    return A7M4_PCIE(h)->p->path;
+}
+
+static int a7m4_pcie_post_load(void *opaque, int version_id)
+{
+    a7m4_pcie_msi_remap(opaque);
+    return 0;
+}
+
+static const VMStateDescription vmstate_a7m4_pcie = {
+    .name = "a7m4-pcie",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = a7m4_pcie_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_ARRAY(own, A7m4PcieState, 0x1000),
+        VMSTATE_UINT32(viewport, A7m4PcieState),
+        VMSTATE_UINT32_2DARRAY(atu, A7m4PcieState, 8, 7),
+        VMSTATE_INT32_ARRAY(level, A7m4PcieState, 4),
+        VMSTATE_UINT32(msi_status, A7m4PcieState),
+        VMSTATE_BOOL(msi_warned, A7m4PcieState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static void a7m4_pcie_class_init(ObjectClass *oc, const void *data)
+{
+    PCI_HOST_BRIDGE_CLASS(oc)->root_bus_path = a7m4_pcie_root_bus_path;
+    DEVICE_CLASS(oc)->vmsd = &vmstate_a7m4_pcie;
+}
+
+static uint64_t a7m4_pcie_phy_link_read(void *opaque, hwaddr off, unsigned size)
+{
+    return 0x2;
+}
+
+static void a7m4_pcie_phy_link_write(void *opaque, hwaddr off, uint64_t val,
+                                     unsigned size)
+{
+}
+
+static const MemoryRegionOps a7m4_pcie_phy_link_ops = {
+    .read = a7m4_pcie_phy_link_read,
+    .write = a7m4_pcie_phy_link_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+};
+
+static const TypeInfo a7m4_pcie_type = {
+    .name = TYPE_A7M4_PCIE,
+    .parent = TYPE_PCI_HOST_BRIDGE,
+    .instance_size = sizeof(A7m4PcieState),
+    .class_init = a7m4_pcie_class_init,
+};
+
+static void a7m4_create_pcie(MemoryRegion *sysmem, DeviceState *gic,
+                             const A7m4PcieParams *p)
+{
+    DeviceState *host = qdev_new(TYPE_A7M4_PCIE);
+    A7m4PcieState *s = A7M4_PCIE(host);
+    PCIBus *bus;
+    g_autofree char *dbi = g_strdup_printf("%s-dbi", p->name);
+    g_autofree char *cfg = g_strdup_printf("%s-cfg", p->name);
+    g_autofree char *phy = g_strdup_printf("%s-phy-link", p->name);
+    g_autofree char *io = g_strdup_printf("%s-io", p->name);
+
+    s->p = p;
+    s->own[PCI_VENDOR_ID] = 0xc3;
+    s->own[PCI_VENDOR_ID + 1] = 0x16;
+    s->own[PCI_DEVICE_ID] = 0xcd;
+    s->own[PCI_DEVICE_ID + 1] = 0xab;
+    s->own[PCI_CLASS_DEVICE] = 0x04;
+    s->own[PCI_CLASS_DEVICE + 1] = 0x06;
+    s->own[PCI_HEADER_TYPE] = PCI_HEADER_TYPE_BRIDGE;
+    s->irq = qdev_get_gpio_in(gic, p->spi);
+    memory_region_init_io(&s->dbi, OBJECT(host), &a7m4_pcie_dbi_ops, s, dbi,
+                          p->dbi_size);
+    memory_region_add_subregion_overlap(sysmem, p->dbi, &s->dbi, 1);
+    memory_region_init_io(&s->cfg, OBJECT(host), &a7m4_pcie_cfg_ops, s, cfg,
+                          p->cfg_size);
+    memory_region_add_subregion_overlap(sysmem, p->cfg, &s->cfg, 1);
+    {
+        MemoryRegion *link = g_new0(MemoryRegion, 1);
+
+        memory_region_init_io(link, OBJECT(host), &a7m4_pcie_phy_link_ops, s,
+                              phy, 4);
+        memory_region_add_subregion_overlap(sysmem, p->phy_link, link, 1);
+    }
+    if (p->msi) {
+        g_autofree char *trap = g_strdup_printf("%s-msi-trap", p->name);
+
+        memory_region_init_io(&s->msi_trap, OBJECT(host), &a7m4_pcie_msi_trap_ops,
+                              s, trap, 4);
+        memory_region_set_enabled(&s->msi_trap, false);
+        memory_region_add_subregion_overlap(sysmem, 0, &s->msi_trap, 10);
+        msi_nonbroken = true;
+    }
+    memory_region_init(&s->io, OBJECT(host), io, 0x10000);
+    bus = pci_root_bus_new(host, p->bus, sysmem, &s->io, 0, TYPE_PCI_BUS);
+    s->parent_obj.bus = bus;
+    pci_bus_irqs(bus, a7m4_pcie_set_irq, s, 4);
+    pci_bus_map_irqs(bus, a7m4_pcie_map_irq);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(host), &error_fatal);
+    error_printf("%s: DesignWare RC DBI 0x%" HWADDR_PRIx " cfg 0x%" HWADDR_PRIx
+                 " PHY 0x%" HWADDR_PRIx " SPI %d bus=%s%s\n",
+                 p->name, p->dbi, p->cfg, p->phy_link, p->spi, p->bus,
+                 p->msi ? " (MSI enabled)" : "");
+}
+
+/*
+ * ---- Dual UHS-I / SSR SD slots (sd-slots=on, ported from sony-fx2) ----
+ *   ch 0 (mmc0 / mmca, A7 IV Slot 2): 0xF10D2000, SPI 180, -drive if=sd,index=1
+ *   ch 1 (mmc1 / mmcb, A7 IV Slot 1): 0xF10D4000, SPI 182, -drive if=sd,index=2
+ */
+static const hwaddr a7m4_sd_base[2] = { 0xF10D2000ULL, 0xF10D4000ULL };
+static const int a7m4_sd_spi[2] = { 180, 182 };
+
+static void a7m4_create_sd_slot(DeviceState *gic, MemoryRegion *dma, int ch)
+{
+    DeviceState *sdhci = qdev_new("generic-sdhci");
+    DriveInfo *di = drive_get(IF_SD, 0, 1 + ch);
+
+    object_property_set_link(OBJECT(sdhci), "dma", OBJECT(dma), &error_fatal);
+    qdev_prop_set_uint8(sdhci, "sd-spec-version", 3);
+    qdev_prop_set_uint64(sdhci, "capareg", 0x057834b4ULL | (1ULL << 28));
+    qdev_prop_set_bit(sdhci, "adma64-16byte", true);
+    qdev_prop_set_bit(sdhci, "v4-blkcnt32", true);
+    qdev_prop_set_uint8(sdhci, "uhs", UHS_I);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(sdhci), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(sdhci), 0, a7m4_sd_base[ch], 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(sdhci), 0, qdev_get_gpio_in(gic, a7m4_sd_spi[ch]));
+    if (di) {
+        DeviceState *card = qdev_new("sd-card");
+
+        qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(di), &error_fatal);
+        qdev_prop_set_uint8(card, "ssr-speed-class", 4);   /* Class 10 */
+        qdev_prop_set_uint8(card, "ssr-uhs-grade", 3);     /* U3 */
+        qdev_prop_set_uint8(card, "ssr-video-class", 30);  /* V30 */
+        qdev_prop_set_bit(card, "uhs-i", true);
+        qdev_realize_and_unref(card, qdev_get_child_bus(sdhci, "sd-bus"), &error_fatal);
+        a7m4_sd_inserted[ch] = true;
+    }
+    error_printf("a7m4-sd: mmc%d 0x%" HWADDR_PRIx " SPI %d UHS-I, card %s\n",
+                 ch, a7m4_sd_base[ch], a7m4_sd_spi[ch],
+                 di ? "inserted (Class 10/U3/V30)" : "absent");
+}
+
 static void a7m4_ap_init_peripherals(SonyA6700MachineState *ms,
                                      MemoryRegion *sysmem,
                                      DeviceState *gic,
                                      MemoryRegion *dma)
 {
+    if (a7m4_sd_slots) {
+        if (ms->sd_slot) {
+            error_report("sony-a7m4: sd-slots=on cannot be combined with legacy sd-slot=on");
+            exit(1);
+        }
+        a7m4_create_sd_slot(gic, dma, 0);
+        a7m4_create_sd_slot(gic, dma, 1);
+    }
+
+    if (a7m4_pcie_n) {
+        a7m4_create_pcie(sysmem, gic, &a7m4_pcie_n_params);
+    }
+    if (a7m4_pcie_m0) {
+        a7m4_create_pcie(sysmem, gic, &a7m4_pcie_m0_params);
+    }
+
     if (a7m4_sdio_host) {
         /*
          * a7m4: Wi-Fi SDIO port ([MMC2][SDIO], udif mmc2 = 0xF10D8000, SPI 178).
@@ -638,6 +1119,22 @@ static void sony_a7m4_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "sdio-host",
                                           "[stand-in] a7m4: SDIO (WiFi) SDHCI at 0xF10D8000, SPI 178 "
                                           "with an empty bus (default: off)");
+    object_class_property_add_bool(oc, "sd-slots", sony_a7m4_get_sd_slots,
+                                   sony_a7m4_set_sd_slots);
+    object_class_property_set_description(oc, "sd-slots",
+                                          "[model] a7m4: dual UHS-I/SSR SD slots (mmc0 0xF10D2000 "
+                                          "IF_SD index=1, mmc1 0xF10D4000 IF_SD index=2) + SCU "
+                                          "0xF1388F44 card detect (default: off)");
+    object_class_property_add_bool(oc, "pcie-m0", sony_a7m4_get_pcie_m0,
+                                   sony_a7m4_set_pcie_m0);
+    object_class_property_set_description(oc, "pcie-m0",
+                                          "[model] a7m4: DesignWare PCIe RC + MSI for CFexpress "
+                                          "Type A (0xF6800000, SPI 0xA8, bus=pcie-m0; default: off)");
+    object_class_property_add_bool(oc, "pcie-n", sony_a7m4_get_pcie_n,
+                                   sony_a7m4_set_pcie_n);
+    object_class_property_set_description(oc, "pcie-n",
+                                          "[model] a7m4: DesignWare PCIe RC pcie_n "
+                                          "(0xF6400000, SPI 0xAE, bus=pcie-n; default: off)");
 }
 
 static const TypeInfo sony_a7m4_machine_type = {
@@ -649,6 +1146,7 @@ static const TypeInfo sony_a7m4_machine_type = {
 static void sony_a7m4_machine_register(void)
 {
     type_register_static(&a7m4_i2c_probe_info);
+    type_register_static(&a7m4_pcie_type);
     type_register_static(&sony_a7m4_machine_type);
 }
 

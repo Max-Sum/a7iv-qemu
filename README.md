@@ -2,9 +2,10 @@
 
 Full-system QEMU 11.1.4 emulator for the **Sony ILCE-7M4 (A7 IV)** (`CXD90057` / BIONZ XR, 4× Cortex-A35 AP + 4× Cortex-A9 CP).
 
-The A7 IV shares the `CXD90057` SoC with the ILCE-6700, so this repository builds two A7 IV QEMU machines on top of [`AlphaPrism-dev/emulators`](https://github.com/AlphaPrism-dev/emulators) (vendored verbatim in `upstream-a6700/`, commit `c9ac65c`, GPL-2.0-or-later):
+The A7 IV shares the `CXD90057` SoC with the ILCE-6700, so this repository builds two A7 IV QEMU machines on top of [`AlphaPrism-dev/emulators`](https://github.com/AlphaPrism-dev/emulators) (vendored verbatim in `upstream-a6700/`, PR #3 commit `c8fc8df`, GPL-2.0-or-later):
 - **`sony-a7m4`** ([`hw/arm/sony-a7m4.c`](hw/arm/sony-a7m4.c)) — A7 IV AP machine (subtype of `sony-a6700`)
 - **`sony-a7m4-cp`** ([`hw/arm/sony-a7m4-cp.c`](hw/arm/sony-a7m4-cp.c)) — A7 IV CP machine (subtype of `sony-a6700-cp`)
+- **`sony-a6700-darwin`** (from `upstream-a6700/`) — Cortex-M3 Darwin sub-MCU machine (`darwin_core.bin`) over AP SIO ch0 (`darwin-link`)
 
 All A7 IV-specific peripherals, key maps, dials, touch controller, and generic PCIe DMA link code live in `hw/arm/sony-a7m4.c` and `hw/arm/sony-a7m4-cp.c`, wired to the untouched `upstream-a6700/` base via the minimal hook patch [`patches/a6700-a7m4-hooks.patch`](patches/a6700-a7m4-hooks.patch).
 
@@ -21,10 +22,10 @@ Status legend: ✅ Working · ⚠️ Partial / Stand-in · ❌ Not yet implement
 | **AP Linux & Userspace (`sony-a7m4`)** | ✅ Working | 4-core Cortex-A35 boots stock v6.02 kernel, `init2`, `im.elf`, `av-cam` (LIRO), `AppFw`/`MPR` (202/226 `im.elf` threads active). |
 | **CP RTOS Co-Simulation (`sony-a7m4-cp`)** | ✅ Working | 4-core TOPPERS (`cpapp-b.bin`) runs in lockstep with AP over PCIe DMA (`cp-link-generic`) and reaches the shooting screen (`rep_shooting -> scr0132_0002`). |
 | **Display — OSD Overlay (AP)** | ✅ Working | Live AP-side GPE OSD alpha framebuffer is rendered in the browser via `tools/osd_web.py`. |
-| **Display — Live View & Video Plane (CP)** | ❌ Not implemented | **No live view video.** On real hardware, the LCD/EVF display pipeline is driven by the CP/ISP side, and the AP outputs an alpha OSD overlay composited on top. Currently only the AP OSD overlay is displayed (planned for **M6**). |
+| **Display — Live View & Video Plane (CP)** | ⚠️ Partial | CP display output (`cp-disp-latch`), video output transmitter (`cp-vout-ready`), and VPH frame-sync timing (`cp-vph-ext-window` / `cp-vph-u2-compare` / `cp-vph-sync-frame`) models are active from `emulators#3`; virtual sensor input & composited CP video scanout are still open for **M6**. |
 | **Camera Sensor / ISP / Lens Input** | ❌ Not implemented | No virtual image sensor input, ISP pipeline, shutter capture, or E-mount lens protocol (planned for **M6**). |
 | **Physical Controls & Touch** | ✅ Working | AP keys (`OK`/arrows/joystick/`C1`), CP keys (`REC`/`C2`/`C3`/`Fn`/`C4` + `MENU`/`PLAY` stand-in), front/rear dials, control wheel, Still/Movie/S&Q collar, mode dial (partial), I2C touch panel (`0x20` / `INTID 0x134`), and browser control panel (`tools/osd_web.py`). |
-| **Storage (SD / CFexpress A) & Settings** | ❌ Not implemented | Dual card slots are not modelled yet; eMMC runs with `snapshot=on` by default (planned for **M5**). |
+| **Storage (SD / CFexpress A) & Settings** | ⚠️ Partial | Dual UHS-I / Class 10 / U3 / V30 SD slots (`sd-slots=on`: `mmc0` Slot 2 + `mmc1` Slot 1) and CFexpress Type A DesignWare PCIe RC + MSI (`pcie-m0=on` + NVMe `x-msi-only=on`) ported from `qemu-fx2`; CP card-door media-cover switch & persistent eMMC reboot verification still open for **M5**. |
 | **Connectivity (Wi-Fi / BT / USB Remote)** | ❌ Not implemented | Empty SDIO host stand-in (`sdio-host=on`) only; no BCM4339 Wi-Fi, Bluetooth, or USB remote/streaming. |
 | **Offline Firmware Updater (CFW)** | ❌ Not implemented | `nflasha1` updater kernel flow & FDAT flashing not yet run end-to-end (planned for **M7**). |
 
@@ -117,6 +118,20 @@ python3 tools/osd_web.py runs/demo/ap --port 8765
 
 Open `http://127.0.0.1:8765` in your browser to view the live AP OSD overlay and interact via buttons, joystick, dials, keyboard shortcuts, or clicking directly on the canvas (touch input).
 
+### Storage Cards (SD & CFexpress Type A)
+
+Create a 32 GiB sparse exFAT card image (macOS):
+
+```sh
+./tools/make_card.sh inputs/card.img
+```
+
+Pass card images via environment variables to `run.sh` or `tools/cosim.py`:
+- `SD1_IMG=<path>` — Slot 1 SD (`mmc1`, `0xF10D4000`, SPI 182, `IF_SD` index 2; enables `sd-slots=on`)
+- `SD2_IMG=<path>` — Slot 2 SD (`mmc0`, `0xF10D2000`, SPI 180, `IF_SD` index 1; enables `sd-slots=on`)
+- `CFX_IMG=<path>` — Slot 1 CFexpress Type A (`pcie_m0` NVMe with `x-msi-only=on`; enables `pcie-m0=on`)
+- `PERSIST_CARDS=1` — write card changes back to the image instead of QEMU `snapshot=on`
+
 ### Standalone AP Boot
 
 ```sh
@@ -139,12 +154,21 @@ SMP=4 MACHINE_OPTS=",crypt-window-wait=off,pcie-link-gen3=on" ./run.sh 120 runs/
 │   ├── sony-a7m4.c              # Sony ILCE-7M4 AP machine & board peripherals
 │   └── sony-a7m4-cp.c           # Sony ILCE-7M4 CP machine, keys, dials, ADC & I2C touch
 ├── patches/
-│   ├── a6700-a7m4-hooks.patch   # Minimal hook points bridging upstream-a6700 to sony-a7m4*.c
-│   ├── qemu-icount-div.patch    # QEMU core icount fix
-│   └── qemu-rr-kick.patch       # QEMU core round-robin kick fix
+│   ├── a6700-a7m4-hooks.patch        # Minimal hook points bridging upstream-a6700 to sony-a7m4*.c
+│   ├── qemu-fx2-arm-cnt-no-bql.patch # Opt-in lock-free generic timer (x-cnt-no-bql) for MTTCG
+│   ├── qemu-fx2-nvme-msi.patch       # Plain 64-bit MSI mode (x-msi-only) for QEMU NVMe
+│   ├── qemu-fx2-pl330-mfifo.patch    # Per-channel PL330 MFIFO, O(1) tag_cnt, DMAWMB flush
+│   ├── qemu-fx2-sd-1-ssr-speed.patch # SD Status speed class / UHS grade / video class (C10/U3/V30)
+│   ├── qemu-fx2-sd-2-uhs-i.patch     # SD UHS-I (S18A, CMD11 1.8V switch, SDR50/SDR104, CMD23)
+│   ├── qemu-fx2-sdhci-adma-one-shot.patch # One-shot ADMA2 descriptor execution (avoid multi-vCPU race)
+│   ├── qemu-fx2-sdhci-vmstate.patch  # Migrate SDHCI HOSTCTL2 across savevm/loadvm
+│   ├── qemu-fx2-wfe-exclusive-yield.patch # Yield on WFE with exclusive monitor under RR TCG
+│   ├── qemu-icount-div.patch         # QEMU core icount fix
+│   └── qemu-rr-kick.patch            # QEMU core round-robin kick fix
 ├── tools/
 │   ├── cosim.py                 # Lockstep AP + CP co-simulation launcher
 │   ├── osd_web.py               # Self-contained live OSD viewer & interactive control panel
+│   ├── make_card.sh             # 32 GiB sparse exFAT SD/CFexpress card image builder (macOS)
 │   ├── mk_appli.py              # Self-contained UDTRFIRM 0800_appli extractor
 │   ├── mk_emmc.sh               # Sony 8246 eMMC image builder
 │   ├── mk_cp_fixtures.py        # CP memory/loader fixture generator
@@ -154,7 +178,7 @@ SMP=4 MACHINE_OPTS=",crypt-window-wait=off,pcie-link-gen3=on" ./run.sh 120 runs/
 │   ├── hmp.py                   # Send commands to QEMU HMP monitor socket
 │   ├── imdiff.sh                # Compare guest im.elf threads against camera reference
 │   └── apcrash.py / cplog.py / sigs.py / slots.py  # Diagnostics & log inspection
-└── upstream-a6700/              # Verbatim AlphaPrism-dev/emulators sony-a6700 base (c9ac65c)
+└── upstream-a6700/              # Verbatim AlphaPrism-dev/emulators sony-a6700 base (PR #3 c8fc8df)
 ```
 
 ---
@@ -171,8 +195,8 @@ Status legend: ✅ done · ⚠️ partial / worked around · ⬜ open
   - Live AP-side GPE OSD framebuffer scanout and browser viewer (`tools/osd_web.py`).
 - **M4: Controls & interactive UI** ✅
   - AP & CP buttons (`qom-set /machine key <name> press|release`), front/rear dials & control wheel (`jog`), Still/Movie/S&Q collar & mode dial (`adc`), FocalTech I2C touch screen (`0x20` / `INTID 0x134`), and web control panel (`tools/osd_web.py`).
-- **M5: Storage & persistent settings** ⬜
-  - Dual SD / CFexpress Type A slot models and verifying settings written back to eMMC survive a reboot.
+- **M5: Storage & persistent settings** ⚠️
+  - Dual UHS-I / SSR SD slots (`sd-slots=on`) and CFexpress Type A DesignWare PCIe RC + MSI (`pcie-m0=on` + NVMe `x-msi-only=on`) ported from `qemu-fx2`; CP card-door switch wiring and persistent eMMC reboot verification remain open.
 - **M6: Camera sensor input & CP live view display compositing** ⬜ *(long-term)*
   - Virtual camera sensor / ISP frame input so live view monitoring becomes active on CP.
   - CP-side display output pipeline (LCD & EVF timing/video plane) with the AP OSD alpha overlay composited on top of the CP video plane, matching real hardware architecture.
@@ -199,4 +223,4 @@ To keep reverse-engineering evidence transparent, temporary stand-ins in the C m
 ## License & Credits
 
 - Machine C sources (`hw/arm/sony-a7m4.c`, `hw/arm/sony-a7m4-cp.c`, and `upstream-a6700/hw/arm/*.c`) are licensed under **GPL-2.0-or-later** (see [`LICENSE`](LICENSE)).
-- Based on the `sony-a6700` research machine from [`AlphaPrism-dev/emulators`](https://github.com/AlphaPrism-dev/emulators) (commit `c9ac65c`).
+- Based on the `sony-a6700` research machine from [`AlphaPrism-dev/emulators`](https://github.com/AlphaPrism-dev/emulators) (PR #3 commit `c8fc8df`: CP display/vout/VPH, Darwin sub-MCU, mask-ROM/SPAcc/SPI0), with SD UHS-I/SSR, CFexpress PCIe/NVMe MSI, PL330 MFIFO, and TCG patches ported from `qemu-fx2` ([`AlphaPrism-dev/emulators#8`](https://github.com/AlphaPrism-dev/emulators/pull/8)).
