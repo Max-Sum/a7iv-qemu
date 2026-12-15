@@ -240,7 +240,6 @@ Status legend: ✅ done · ⚠️ partial / worked around · ⬜ open
 To keep reverse-engineering evidence transparent, temporary stand-ins in the C models are marked with `LOOKAHEAD` comments:
 
 - **No live view / camera input**: Only the AP OSD alpha plane is rendered; the background behind OSD elements is blank because CP live view and camera sensor input are not yet modelled (M6).
-- **MENU on shooting screen**: `MENU` opens the main menu from playback and closes the Fn menu on the shooting screen, but does not open the main menu directly from the shooting screen yet (likely gated on live-view / sensor monitoring readiness).
 - **Mode dial positions**: `adc 1 4 0x80` + `adc 1 5 0x3ff` (with collar on photo) selects Intelligent Auto; remaining mode-dial ADC bands are not yet mapped.
 - **Touch calibration stand-in**: VGA touch calibration multipliers (`0x1484D3E` / `0x1484D46`, from Backup `0x7B0018`/`19`) are injected on the first touch because that Backup block is not yet populated in the CP fixture.
 - **WLAN stand-in**: `sdio-host=on` exposes an empty SDHCI controller at `0xF10D8000` (SPI 178), and `mk_emmc.sh` sets `ulogio` `FLTA=1` (`ULOGIO_FLTA=0` to disable) so `loadWlanHostDrivers_bcm4339` returns `-1` cleanly instead of trapping.

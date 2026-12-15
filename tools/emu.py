@@ -633,7 +633,7 @@ def cmd_start(args: argparse.Namespace) -> int:
         print(f"[{name}] ready in {info['boot_seconds']}s! (keep this session alive for all key/shot checks)")
         print(f"  screen: {info['screen']}")
         print(f"  shot:   {info['shot']} ({info['width']}x{info['height']}, non_black={info['non_black']})")
-        print(f"  next:   python3 tools/emu.py key PLAY --name {name}   # then key MENU for main menu")
+        print(f"  next:   python3 tools/emu.py key MENU --name {name}   # open main menu")
     return 0
 
 

@@ -15,7 +15,7 @@
  */
 
 /* ---- CP GPIO keys, TPU, ADC, and FocalTech I2C touch state ---- */
-#define A7M4_CP_KEYS_RESET_HIGH "7.18,7.20,11.20,17.9,17.10,17.11,17.12,17.18"
+#define A7M4_CP_KEYS_RESET_HIGH "7.18,7.20,11.20,17.6,17.7,17.9,17.10,17.11,17.12,17.13,17.14,17.18"
 static bool a7m4_cp_machine;
 static bool a7m4_cp_keys;
 static DeviceState *a7m4_cp_keys_gpio;

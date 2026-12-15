@@ -46,7 +46,7 @@
 
 ## Important Emulator Notes
 
-- **Opening Main Menu**: Because live-view sensor input is not yet modeled (M6), `MENU` does not open the main menu directly from the shooting screen (`scr0132`). Press `PLAY` first (to enter `rep_playback`), then press `MENU`.
+- **Opening Main Menu**: `MENU` opens the main menu directly from the shooting screen (`scr0132`) as well as from playback (`PLAY`).
 - **Available keys**:
   - AP: `OK` (`ENTER`), `UP`, `DOWN`, `LEFT`, `RIGHT`, `C1`, `MS_UP`, `MS_DOWN`, `MS_LEFT`, `MS_RIGHT`, `MS_PUSH`
   - CP: `MENU`, `PLAY`, `FN`, `REC`, `C2`, `C3`, `C4`
