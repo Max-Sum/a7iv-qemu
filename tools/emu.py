@@ -138,7 +138,7 @@ def _touch_session(sess: dict[str, Any], **updates: Any) -> dict[str, Any]:
     return fresh
 
 
-def _inputs_fingerprint(inputs_dir: Path, sd1: str, sd2: str, cfx: str, ap_opts: str, cp_opts: str) -> str:
+def _inputs_fingerprint(inputs_dir: Path, sd1: str, sd2: str, cfx: str, ap_opts: str, cp_opts: str, fast: bool = False, lockstep: int = 2000000) -> str:
     h = hashlib.sha256()
     h.update(f"inputs={inputs_dir}\n".encode())
     for rel in ("emmc.img", "vmlinux.bin", "initrd.img", "av-cam.bin", "cp/cpapp-b.bin"):
@@ -151,7 +151,7 @@ def _inputs_fingerprint(inputs_dir: Path, sd1: str, sd2: str, cfx: str, ap_opts:
             p = Path(path_str).resolve()
             st = p.stat() if p.exists() else None
             h.update(f"{label}={p}:{st.st_size if st else -1}:{int(st.st_mtime_ns) if st else -1}\n".encode())
-    h.update(f"ap_opts={ap_opts}\ncp_opts={cp_opts}\n".encode())
+    h.update(f"ap_opts={ap_opts}\ncp_opts={cp_opts}\nfast={int(fast)}\nlockstep={lockstep}\n".encode())
     return h.hexdigest()[:16]
 
 
@@ -397,11 +397,24 @@ def cmd_serve(args: argparse.Namespace) -> int:
     env = dict(os.environ)
     env["EMU_MANAGED"] = "1"
     env["INPUTS"] = str(Path(args.inputs).resolve())
-    env["LOCKSTEP"] = str(args.lockstep)
     env["KEEP_ON_CRASH"] = "1"
     env["AP_OPTS"] = _merge_ap_opts(args.ap_opts or "", scanout_dir)
-    if args.cp_opts:
-        env["CP_OPTS"] = args.cp_opts
+    cp_opts = args.cp_opts or ""
+    if args.fast:
+        env.pop("LOCKSTEP", None)
+        env["NOICOUNT"] = "1"
+        cp_qextra = env.get("CP_QEMU_EXTRA", "")
+        if "-icount" not in cp_qextra:
+            cp_qextra = (cp_qextra + " -icount shift=1,sleep=off").strip()
+        env["CP_QEMU_EXTRA"] = cp_qextra
+        if "cp-rr-slice-ns=" not in cp_opts:
+            cp_opts = ",".join(p for p in (cp_opts, "cp-rr-slice-ns=2000000") if p)
+    elif args.lockstep > 0:
+        env["LOCKSTEP"] = str(args.lockstep)
+    else:
+        env.pop("LOCKSTEP", None)
+    if cp_opts:
+        env["CP_OPTS"] = cp_opts
     else:
         env.pop("CP_OPTS", None)
     if args.sd1:
@@ -417,7 +430,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
 
     cosim_cmd = [sys.executable, str(TOOLS_DIR / "cosim.py"), str(args.max_wall), str(run_dir)]
     print(f"[emu-serve] starting cosim: {' '.join(cosim_cmd)}", flush=True)
-    print(f"[emu-serve] INPUTS={env['INPUTS']} LOCKSTEP={env['LOCKSTEP']} AP_OPTS={env['AP_OPTS']}", flush=True)
+    mode_desc = "fast (AP MTTCG + CP icount/rr)" if args.fast else f"LOCKSTEP={env.get('LOCKSTEP', 'off')}"
+    print(f"[emu-serve] INPUTS={env['INPUTS']} {mode_desc} AP_OPTS={env['AP_OPTS']}", flush=True)
     proc = subprocess.Popen(cosim_cmd, env=env, cwd=str(HERE))
 
     web_proc: subprocess.Popen[Any] | None = None
@@ -438,7 +452,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
         "scanout_dir": str(scanout_dir),
         "inputs_dir": env["INPUTS"],
         "ap_opts": env["AP_OPTS"],
-        "cp_opts": args.cp_opts or "",
+        "cp_opts": cp_opts,
+        "fast": bool(args.fast),
         "fingerprint": args.fingerprint,
         "started_at": sess_data.get("started_at", _now()),
         "last_used_at": _now(),
@@ -511,7 +526,7 @@ def cmd_start(args: argparse.Namespace) -> int:
     if not inputs_dir.is_dir():
         raise SystemExit(f"error: inputs directory not found: {inputs_dir}")
 
-    fp = _inputs_fingerprint(inputs_dir, args.sd1 or "", args.sd2 or "", args.cfx or "", args.ap_opts or "", args.cp_opts or "")
+    fp = _inputs_fingerprint(inputs_dir, args.sd1 or "", args.sd2 or "", args.cfx or "", args.ap_opts or "", args.cp_opts or "", fast=args.fast, lockstep=0 if args.fast else args.lockstep)
 
     existing = _read_session(name)
     if existing and _pid_alive(int(existing.get("pid", 0))):
@@ -583,6 +598,8 @@ def cmd_start(args: argparse.Namespace) -> int:
         serve_cmd += ["--cfx", str(Path(args.cfx).expanduser().resolve())]
     if args.web_port:
         serve_cmd += ["--web-port", str(args.web_port)]
+    if args.fast:
+        serve_cmd.append("--fast")
     if args.full_logs:
         serve_cmd.append("--full-logs")
 
@@ -945,6 +962,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--ap-opts", default="", help="Extra AP machine options (e.g. ',log-level=all')")
     sp.add_argument("--cp-opts", default="", help="Extra CP machine options")
     sp.add_argument("--lockstep", type=int, default=2000000, help="Lockstep quantum ns (default: 2000000)")
+    sp.add_argument("--fast", action="store_true", help="Hybrid fast mode: AP 4-thread MTTCG + x-cnt-no-bql, CP icount shift=1 + cp-rr-slice-ns=2000000 (no lockstep)")
     sp.add_argument("--idle-timeout", type=int, default=1800, help="Auto-stop after N idle seconds (0=never, default: 1800)")
     sp.add_argument("--max-wall", type=int, default=86400, help="Hard max wall seconds for cosim (default: 86400)")
     sp.add_argument("--boot-timeout", type=float, default=240.0, help="Max seconds to wait for OSD ready (default: 240)")
@@ -1057,6 +1075,7 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--run-dir", required=True)
     sp.add_argument("--inputs", required=True)
     sp.add_argument("--lockstep", type=int, default=2000000)
+    sp.add_argument("--fast", action="store_true")
     sp.add_argument("--idle-timeout", type=int, default=1800)
     sp.add_argument("--max-wall", type=int, default=86400)
     sp.add_argument("--fingerprint", required=True)

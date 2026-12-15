@@ -22,7 +22,7 @@
    ```
    - Automatically enables `LOCKSTEP=2000000`, `sdio-host=on`, `display-scanout=on`, `KEEP_ON_CRASH=1`, quiet bridge logs, and `cp front idle`.
    - Waits until `scr0132`/OSD is rendered, saves `boot_ready.png`, and stays alive in the background (default idle auto-stop: 30 min).
-   - Optional flags: `--sd1`, `--sd2`, `--cfx`, `--ap-opts`, `--cp-opts`, `--web-port 8765`, `--restart`.
+   - Optional flags: `--fast` (AP 4-thread MTTCG + CP `icount shift=1` / `cp-rr-slice-ns=2000000`, ~40–45s cold boot), `--sd1`, `--sd2`, `--cfx`, `--ap-opts`, `--cp-opts`, `--web-port 8765`, `--restart`.
 
 3. **Interact step-by-step and view the returned PNG** (1–2 seconds per turn):
    ```sh

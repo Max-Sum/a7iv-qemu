@@ -13,7 +13,16 @@ mkdir -p "$OUT"; cd "$OUT"
 # The camera logs to ttynull0; send the console to UART0.
 sed 's/console=ttynull0/console=ttyAMA0,460800 earlycon=pl011,0xf1000000/' "$I/kemco.txt" | sed "${KEMCO_SED:-s/^//}" > kemco.emu.txt
 SMP="${SMP:-1}"
-ICOUNT=""; [ "$SMP" -gt 1 ] && [ -z "$NOICOUNT" ] && ICOUNT="-icount ${ICOUNT_SHIFT:-shift=1},sleep=off"
+ICOUNT=""
+TCG_OPTS=""
+if [ "$SMP" -gt 1 ]; then
+  if [ -z "$NOICOUNT" ]; then
+    ICOUNT="-icount ${ICOUNT_SHIFT:-shift=1},sleep=off"
+  else
+    case " $QEMU_EXTRA " in *" -accel "*) ;; *) TCG_OPTS="$TCG_OPTS -accel tcg,thread=multi" ;; esac
+    case " $QEMU_EXTRA " in *x-cnt-no-bql*) ;; *) TCG_OPTS="$TCG_OPTS -global cortex-a35-arm-cpu.x-cnt-no-bql=on" ;; esac
+  fi
+fi
 CARD_SNAP="$([ -n "$PERSIST_CARDS" ] || echo ,snapshot=on)"
 MOPTS="${MACHINE_OPTS}"
 set --
@@ -58,5 +67,5 @@ p.wait()" "$T" "$Q" -M "sony-a7m4${MOPTS}" -smp "$SMP" -m 4G -display none -no-r
   -kernel "$I/vmlinux.bin" -dtb "$I/cxd90057.dtb" \
   -device loader,file=kemco.emu.txt,addr=0x400001000,force-raw=on \
   -device loader,file="$I/initrd.img",addr=0x408000000,force-raw=on \
-  "$@" $ICOUNT $QEMU_EXTRA -d "${QLOG:-guest_errors}" -D qemu.log > qemu.out 2>&1 || true
+  "$@" $ICOUNT $TCG_OPTS $QEMU_EXTRA -d "${QLOG:-guest_errors}" -D qemu.log > qemu.out 2>&1 || true
 echo "out=$OUT uart_bytes=$(wc -c < uart0.log)"
