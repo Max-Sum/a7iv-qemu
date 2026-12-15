@@ -243,7 +243,6 @@ To keep reverse-engineering evidence transparent, temporary stand-ins in the C m
 - **Mode dial positions**: `adc 1 4 0x80` + `adc 1 5 0x3ff` (with collar on photo) selects Intelligent Auto; remaining mode-dial ADC bands are not yet mapped.
 - **Touch calibration stand-in**: VGA touch calibration multipliers (`0x1484D3E` / `0x1484D46`, from Backup `0x7B0018`/`19`) are injected on the first touch because that Backup block is not yet populated in the CP fixture.
 - **WLAN stand-in**: `sdio-host=on` exposes an empty SDHCI controller at `0xF10D8000` (SPI 178), and `mk_emmc.sh` sets `ulogio` `FLTA=1` (`ULOGIO_FLTA=0` to disable) so `loadWlanHostDrivers_bcm4339` returns `-1` cleanly instead of trapping.
-- **Non-fatal kernel logs**: `PCIe:STALL:dw_pcie_read` backtraces from `pcie_pme_work_fn` appear periodically in `uart0.log` and are harmless.
 
 ---
 

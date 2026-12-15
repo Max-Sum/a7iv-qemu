@@ -107,15 +107,20 @@ static void a7m4_scanout_console_blit(A6700Scanout *tap, unsigned idx)
  * WRITE space AP and READ_REQ space AP_DRAM are served for any AP DRAM address.
  */
 #define A7M4_GEN_LIST_MAX 16
+#define A7M4_GEN_PULL_MAX 16
 #define A7M4_GEN_WCHUNK   0xF00U
 #define A7M4_GEN_RCHUNK   (A6700_LINK_MAX_PAYLOAD - 8U)
 
-static bool a7m4_link_generic;
-static struct {
+typedef struct A7m4GenPull {
     bool used;
     unsigned q;
     uint32_t id, len, off;
     uint64_t pa, dst;
+} A7m4GenPull;
+
+static bool a7m4_link_generic;
+static struct {
+    A7m4GenPull pulls[A7M4_GEN_PULL_MAX];
     unsigned issues[2], aborts;
 } a7m4_gen;
 
@@ -141,15 +146,15 @@ static bool a7m4_gen_cp_pa(uint64_t a, uint32_t len, uint64_t *pa)
     return len <= 0x40000000U && *pa + len <= 0x100000000ULL;
 }
 
-static bool a7m4_gen_read_req(A6700Pciedma *s)
+static bool a7m4_gen_read_req(A6700Pciedma *s, A7m4GenPull *pull)
 {
     A6700LinkBackend *link = s->link;
 
-    a7m4_gen.id = ++s->link_read_id;
-    return link->ops->read_req(link->opaque, a7m4_gen.id,
+    pull->id = ++s->link_read_id;
+    return link->ops->read_req(link->opaque, pull->id,
                                A6700_LINK_SPACE_CP_DRAM,
-                               a7m4_gen.pa + a7m4_gen.off,
-                               MIN(a7m4_gen.len - a7m4_gen.off,
+                               pull->pa + pull->off,
+                               MIN(pull->len - pull->off,
                                    A7M4_GEN_RCHUNK));
 }
 
@@ -170,6 +175,7 @@ static bool a7m4_link_apply_write(A6700LinkChardev *l, A6700CpStub *stub,
                          MEMTXATTRS_UNSPECIFIED, (void *)data, len[i], true);
         data += len[i];
     }
+    smp_wmb();
     l->writes_in++;
     if (l->writes_in <= 32 || l->writes_in % 256 == 0) {
         error_printf("a7m4-cp-link: generic WRITE #%u space AP PA 0x%" PRIx64
@@ -262,20 +268,23 @@ static bool a7m4_pciedma_generic_issue(A6700Pciedma *s, unsigned bank,
             continue;
         }
         if (bank == 1) {
-            if (i != n - 1 || a7m4_gen.used ||
+            A7m4GenPull *pull;
+
+            if (i != n - 1 || q >= A7M4_GEN_PULL_MAX || a7m4_gen.pulls[q].used ||
                 !a7m4_gen_cp_pa(src[i], len[i], &pa) ||
                 !a6700_pciedma_in_ram(s, dst[i], len[i])) {
                 why = "bank B entry: not last, busy, src not CP or dst not AP DRAM";
                 goto abort;
             }
-            a7m4_gen.used = true;
-            a7m4_gen.q = q;
-            a7m4_gen.pa = pa;
-            a7m4_gen.dst = dst[i];
-            a7m4_gen.len = len[i];
-            a7m4_gen.off = 0;
-            if (!a7m4_gen_read_req(s)) {
-                a7m4_gen.used = false;
+            pull = &a7m4_gen.pulls[q];
+            pull->used = true;
+            pull->q = q;
+            pull->pa = pa;
+            pull->dst = dst[i];
+            pull->len = len[i];
+            pull->off = 0;
+            if (!a7m4_gen_read_req(s, pull)) {
+                pull->used = false;
                 why = "READ_REQ refused";
                 goto abort;
             }
@@ -313,33 +322,41 @@ static void a7m4_pciedma_generic_resp(A6700Pciedma *s, uint32_t id,
                                       uint16_t status, const uint8_t *data,
                                       size_t len)
 {
-    unsigned q;
+    A7m4GenPull *pull = NULL;
+    unsigned i, q;
 
-    if (!a7m4_gen.used || id != a7m4_gen.id) {
+    for (i = 0; i < A7M4_GEN_PULL_MAX; i++) {
+        if (a7m4_gen.pulls[i].used && a7m4_gen.pulls[i].id == id) {
+            pull = &a7m4_gen.pulls[i];
+            break;
+        }
+    }
+    if (!pull) {
         error_printf("a7m4-pciedma: READ_RESP id %u matches no pull; ignored\n",
                      id);
         return;
     }
-    q = a7m4_gen.q;
+    q = pull->q;
     if (status != 0 ||
-        len != MIN(a7m4_gen.len - a7m4_gen.off, A7M4_GEN_RCHUNK)) {
-        a7m4_gen.used = false;
+        len != MIN(pull->len - pull->off, A7M4_GEN_RCHUNK)) {
+        pull->used = false;
         error_printf("a7m4-pciedma: READ_RESP id %u refused (status %u "
                      "len %zu); error bit %u\n", id, status, len, 16 + q);
         a6700_pciedma_complete(s, 1, BIT(16 + q));
         return;
     }
-    address_space_rw(&address_space_memory, a7m4_gen.dst + a7m4_gen.off,
+    address_space_rw(&address_space_memory, pull->dst + pull->off,
                      MEMTXATTRS_UNSPECIFIED, (void *)data, len, true);
-    a7m4_gen.off += len;
-    if (a7m4_gen.off < a7m4_gen.len) {
-        if (!a7m4_gen_read_req(s)) {
-            a7m4_gen.used = false;
+    pull->off += len;
+    if (pull->off < pull->len) {
+        if (!a7m4_gen_read_req(s, pull)) {
+            pull->used = false;
             a6700_pciedma_complete(s, 1, BIT(16 + q));
         }
         return;
     }
-    a7m4_gen.used = false;
+    smp_wmb();
+    pull->used = false;
     a6700_pciedma_complete(s, 1, BIT(q));
 }
 
