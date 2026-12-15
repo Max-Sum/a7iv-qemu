@@ -97,7 +97,33 @@ python3 tools/mk_cp_fixtures.py
 
 ## Running
 
-### AP + CP Co-Simulation (Recommended)
+### Interactive Session CLI (Recommended for Verification & Agents)
+
+> **Boot time note:** Cold booting lockstep AP + CP co-simulation to the first OSD frame takes **~60–90 seconds**. Boot once with `tools/emu.py start`, keep the session running, and send keys / inspect PNG screenshots interactively (1–2 seconds per turn) instead of restarting QEMU for each check.
+
+```sh
+# 1. Boot once in the background and wait until OSD is ready (idempotent if already running)
+python3 tools/emu.py start --name demo
+# Optional: --inputs <dir> --sd1 <img1> --sd2 <img2> --cfx <img3> --web-port 8765 --restart
+
+# 2. Interact and inspect PNG screenshots (auto-waits for OSD update and outputs PNG path)
+python3 tools/emu.py key PLAY            # enter playback first, then open main menu
+python3 tools/emu.py key MENU
+python3 tools/emu.py key DOWN DOWN OK
+python3 tools/emu.py dial FRONT+ 2       # FRONT+/-, REAR+/-, WHEEL+/-
+python3 tools/emu.py touch 360 240       # 0..719 x 0..479
+python3 tools/emu.py shot /tmp/osd.png   # capture PNG without sending input
+python3 tools/emu.py screens             # list AP 'open screen:' transitions
+python3 tools/emu.py gsh "ps"            # run shell command inside guest AP
+python3 tools/emu.py status              # list active sessions
+
+# 3. Clean up when done (also auto-stops after --idle-timeout, default 30 min)
+python3 tools/emu.py stop --name demo
+```
+
+### Raw AP + CP Co-Simulation (`tools/cosim.py`)
+
+For fixed-duration boot/bring-up runs or full per-packet bridge/slot logging:
 
 ```sh
 AP_OPTS=",sdio-host=on" LOCKSTEP=2000000 KEEP_ON_CRASH=1 python3 tools/cosim.py 500 runs/demo
@@ -166,6 +192,8 @@ SMP=4 MACHINE_OPTS=",crypt-window-wait=off,pcie-link-gen3=on" ./run.sh 120 runs/
 │   ├── qemu-icount-div.patch         # QEMU core icount fix
 │   └── qemu-rr-kick.patch            # QEMU core round-robin kick fix
 ├── tools/
+│   ├── emu.py                   # Persistent AP+CP session CLI (boot once, interactive key/dial/touch + PNG shot)
+│   ├── emu_lib.py               # Shared HMP, input dispatch, and stdlib PPM->PNG helpers
 │   ├── cosim.py                 # Lockstep AP + CP co-simulation launcher
 │   ├── osd_web.py               # Self-contained live OSD viewer & interactive control panel
 │   ├── make_card.sh             # 32 GiB sparse exFAT SD/CFexpress card image builder (macOS)

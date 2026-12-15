@@ -16,13 +16,24 @@ import argparse
 import collections
 import json
 import os
-import socket
 import struct
 import sys
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from emu_lib import (  # noqa: E402
+    AP_KEYS,
+    CP_KEYS,
+    DEFAULT_JOG_STEP as JOG_STEP,
+    DEFAULT_KEY_HOLD_S as HOLD,
+    DIALS,
+    hmp,
+    init_cp_front_idle,
+    read_ppm,
+)
 
 HTML_PAGE = """<!doctype html>
 <html lang="en">
@@ -207,32 +218,6 @@ poll();
 </html>
 """
 
-# Button name -> (target_machine, HMP key name)
-AP_KEYS = {
-    "OK": "enter", "UP": "up", "LEFT": "left", "DOWN": "down", "RIGHT": "right",
-    "C1": "custom",
-    "MS_UP": "js-up", "MS_DOWN": "js-down", "MS_LEFT": "js-left",
-    "MS_RIGHT": "js-right", "MS_PUSH": "js-push",
-}
-# CP-side buttons (Backup map B GPIO rows with cp-keys=on, plus MENU/PLAY front-word stand-in)
-CP_KEYS = {
-    "REC": "rec", "C2": "c2", "C3": "c3", "FN": "fn", "C4": "c4",
-    "MENU": "menu", "PLAY": "play",
-}
-# Rotary dials: (target_machine, TPU channel, sign)
-# CP pbl_tpu: ch 4 = front dial (0x1C), ch 5 = control wheel (0x1D)
-# AP pbl_tpu: ch 4 = rear dial (0x13)
-DIALS = {
-    "FRONT_DIAL+": ("cp", 4, +1), "FRONT_DIAL-": ("cp", 4, -1),
-    "WHEEL+": ("cp", 5, +1), "WHEEL-": ("cp", 5, -1),
-    "REAR_DIAL+": ("ap", 4, +1), "REAR_DIAL-": ("ap", 4, -1),
-}
-
-JOG_STEP = int(os.environ.get("JOG_STEP", "4"))
-HOLD = float(os.environ.get("KEY_HOLD_S", "0.4"))  # wall time; input.ko scans every 10 ms guest
-LOCK = threading.Lock()
-
-
 class ViewerState:
     def __init__(self) -> None:
         self.osd_frames = 0
@@ -243,42 +228,6 @@ class ViewerState:
     def log(self, msg: str) -> None:
         print(msg, flush=True)
         self.logs.append(msg)
-
-
-def _hmp(cmd: str, sock: Path) -> str:
-    s = socket.socket(socket.AF_UNIX)
-    s.settimeout(5)
-    s.connect(str(sock))
-    buf = b""
-    while b"(qemu)" not in buf:
-        buf += s.recv(4096)
-    s.sendall(cmd.encode() + b"\n")
-    buf = b""
-    while buf.count(b"(qemu)") < 1:
-        buf += s.recv(4096)
-    s.close()
-    return buf.decode(errors="replace")
-
-
-def hmp(cmd: str, sock: Path) -> str:
-    with LOCK:
-        return _hmp(cmd, sock)
-
-
-def read_ppm(p: Path) -> tuple[int, int, bytes]:
-    d = p.read_bytes()
-    parts, i = [], 0
-    while len(parts) < 4:  # P6, w, h, maxval
-        while d[i:i + 1].isspace():
-            i += 1
-        j = i
-        while not d[j:j + 1].isspace():
-            j += 1
-        parts.append(d[i:j])
-        i = j
-    i += 1
-    w, h = int(parts[1]), int(parts[2])
-    return w, h, d[i:i + w * h * 3]
 
 
 def dispatch_input(btn: str, action: str, ap_mon: Path, cp_mon: Path, state: ViewerState) -> None:
@@ -402,7 +351,7 @@ def main() -> int:
     state = ViewerState()
     start_http(state, out, ap_mon, cp_mon, port)
     try:  # release front-word idle bits before first key
-        r = hmp("qom-set /machine key power release", cp_mon)
+        r = init_cp_front_idle(cp_mon)
         state.log(f"cp front idle: {r.strip().splitlines()[1:2]}")
     except OSError as e:
         state.log(f"cp front idle: {e}")

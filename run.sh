@@ -20,6 +20,10 @@ set --
 [ -f "$I/av-cam.bin" ] && set -- "$@" -device loader,file="$I/av-cam.bin",addr=0x401000000,force-raw=on
 [ -f "$I/Backup.bin" ] && set -- "$@" -device loader,file="$I/Backup.bin",addr=0x404000000,force-raw=on
 [ -f "$I/emmc.img" ] && set -- "$@" -drive if=sd,index=0,format=raw,file="$I/emmc.img"$([ -n "$PERSIST" ] || echo ,snapshot=on)
+if [ -n "$SD1_IMG" ] && [ -n "$CFX_IMG" ]; then
+  echo "run.sh: SD1_IMG and CFX_IMG both occupy Combo Slot 1; set at most one" >&2
+  exit 1
+fi
 if [ -n "$SD2_IMG" ]; then
   set -- "$@" -drive if=sd,index=1,format=raw,file="$SD2_IMG""$CARD_SNAP"
   case "$MOPTS" in *sd-slots=*) ;; *) MOPTS="${MOPTS},sd-slots=on" ;; esac
@@ -33,15 +37,22 @@ if [ -n "$CFX_IMG" ]; then
     -device nvme,bus=pcie-m0,addr=0,drive=cfx,serial=A7M4CFX0,x-msi-only=on
   case "$MOPTS" in *pcie-m0=*) ;; *) MOPTS="${MOPTS},pcie-m0=on" ;; esac
 fi
-python3 -c "import subprocess,sys,time
+python3 -c "import os,signal,subprocess,sys,time
 p=subprocess.Popen(sys.argv[2:]); end=time.time()+float(sys.argv[1]); hit=None
+def _stop(sig,frm):
+    if p.poll() is None: p.terminate()
+    try: p.wait(timeout=3)
+    except subprocess.TimeoutExpired: p.kill(); p.wait()
+    sys.exit(0)
+signal.signal(signal.SIGTERM,_stop); signal.signal(signal.SIGINT,_stop)
 while p.poll() is None and time.time()<end:
     time.sleep(1)
     try: tail=open('uart0.log','rb').read()[-4096:]
     except OSError: continue
     if b'end of page' in tail or b'Exception Syndrome' in tail or b'Kernel panic' in tail: hit=time.time()
-    if hit and time.time()-hit>2 and not __import__(\"os\").environ.get(\"KEEP_ON_CRASH\"): break
-p.kill(); p.wait()" "$T" "$Q" -M "sony-a7m4${MOPTS}" -smp "$SMP" -m 4G -display none -no-reboot \
+    if hit and time.time()-hit>2 and not os.environ.get('KEEP_ON_CRASH'): break
+if p.poll() is None: p.kill()
+p.wait()" "$T" "$Q" -M "sony-a7m4${MOPTS}" -smp "$SMP" -m 4G -display none -no-reboot \
   -chardev socket,id=s0,path=$OUT/console.sock,server=on,wait=off,logfile=uart0.log -serial chardev:s0 \
   -monitor unix:$OUT/monitor.sock,server=on,wait=off \
   -kernel "$I/vmlinux.bin" -dtb "$I/cxd90057.dtb" \
