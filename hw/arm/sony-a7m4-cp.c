@@ -429,7 +429,7 @@ static bool a7m4_cp_link_apply_write(CpLinkChardev *l, unsigned n,
     return true;
 }
 
-/* ---- CP GPIO keys, CAkey front-word stand-in, TPU jog, ADC, Touch ---- */
+/* ---- CP GPIO keys, Front SIO5 switches, TPU jog, ADC, Touch ---- */
 static const struct {
     const char *name;
     unsigned port, pin;
@@ -438,8 +438,6 @@ static const struct {
     { "sw7.18", 7, 18 }, { "sw7.19", 7, 19 }, { "sw7.20", 7, 20 }, { "sw11.20", 11, 20 },
 };
 
-#define A7M4_CP_FRONT_WORD_PA    0xF537C0ULL
-#define A7M4_CP_FRONT_VALID_PA   0xF537BDULL
 #define A7M4_CP_FRONT_RELEASED   0x601U
 static uint32_t a7m4_cp_front_word = A7M4_CP_FRONT_RELEASED;
 static const struct {
@@ -449,20 +447,6 @@ static const struct {
     { "power", 0, 0 }, { "play", 1, 1 }, { "menu", 2, 1 }, { "front5", 5, 1 },
     { "front9", 9, 0 }, { "front10", 10, 0 }, { "front11", 11, 1 },
 };
-
-static void a7m4_cp_front_store(void)
-{
-    uint32_t le = cpu_to_le32(a7m4_cp_front_word);
-    uint8_t valid;
-
-    address_space_write(&address_space_memory, A7M4_CP_FRONT_WORD_PA,
-                        MEMTXATTRS_UNSPECIFIED, &le, sizeof(le));
-    address_space_read(&address_space_memory, A7M4_CP_FRONT_VALID_PA,
-                       MEMTXATTRS_UNSPECIFIED, &valid, 1);
-    valid |= 1;
-    address_space_write(&address_space_memory, A7M4_CP_FRONT_VALID_PA,
-                        MEMTXATTRS_UNSPECIFIED, &valid, 1);
-}
 
 static char *sony_a7m4_cp_get_jog(Object *obj, Error **errp)
 {
@@ -670,10 +654,8 @@ static void sony_a7m4_cp_set_key(Object *obj, const char *value, Error **errp)
 
             a7m4_cp_front_word = (a7m4_cp_front_word & ~(1U << a7m4_cp_front_names[i].bit)) |
                                  (lv << a7m4_cp_front_names[i].bit);
-            a7m4_cp_front_store();
-            error_printf("sony-a7m4-cp: key %s %s -> front word 0x%03x at 0x%llx "
-                         "(LOOKAHEAD)\n", f[0], f[1], a7m4_cp_front_word,
-                         (unsigned long long)A7M4_CP_FRONT_WORD_PA);
+            error_printf("sony-a7m4-cp: key %s %s -> front SIO5 word 0x%03x\n",
+                         f[0], f[1], a7m4_cp_front_word);
             return;
         }
     }
@@ -683,6 +665,256 @@ static void sony_a7m4_cp_set_key(Object *obj, const char *value, Error **errp)
 static const char *a7m4_cp_keys_reset_high(void)
 {
     return a7m4_cp_keys ? A7M4_CP_KEYS_RESET_HIGH : "";
+}
+
+/*
+ * ---- Stateful Front sub-MCU SIO ch 5 full-duplex peer (zero CP RAM pokes) ----
+ * Driven by real CP hardware paths (cp-camv-sync=on + cp-sio-window=on + cp-sio-xfer=on):
+ *   MTG CAM0_1 -> FRC0 INTID 0x25 -> SyncTask (FUN_0044ae9c) -> ev=4 -> FUN_00698270 ->
+ *   SIO5 (0xF100A000, INTID 0x1C1) 2x128B full-duplex (TX 0x21/0x61 <-> RX 0x20/0x60) ->
+ *   FUN_00698486 -> 0x902804b6 -> FUN_0050321c (Mode 1 CRC16-CCITT) ->
+ *     - keys pkt[0x1C..0x1D] -> 0xF537BD/0xF537C0 -> 0x90280132 / cp_key_scan_eval
+ *     - media pkt[0x02] (port_state + SetRMDATAHold latch) -> AP 0x8028017C
+ *     - live binary RTC pkt[0x06..0x0C] -> AP udate 0x809005C5
+ */
+typedef struct A7m4FrontPeer {
+    uint32_t media_mask;      /* bit 0 = RM1 CFX, bit 1 = RM2 SD2, bit 2 = RM3 SD1 */
+    uint8_t rm_hold;          /* bits 0..2: SetRMDATAHold latches (auto-cleared on eject) */
+    uint8_t last_tx2;         /* last observed tx[0x02] for change logging */
+    uint8_t ctrl_echo;        /* tx[0x03] & 0x81 echoed in rx[0x03] */
+    uint8_t hs_echo[7];       /* tx[0x14..0x1A] echoed in rx[0x15..0x1B] (slot 0x2B ACK) */
+    bool hs_valid;
+    bool shutdown_ack;        /* tx[0x1B] & 0x80 -> rx[0x1E] |= 0x80 */
+    bool service_ack;         /* non-zero tx[0x25..0x33] -> rx[0x28..0x29] = 0x0001 */
+    bool rtc_inited;
+    int64_t rtc_base_sec;     /* Unix epoch seconds at virtual t=0 (+ RTC-set adjustments) */
+    uint8_t rx_buf[256];      /* latched paired 256B Mode-1 reply for 0x21 + 0x61 */
+    uint32_t exchanges;
+} A7m4FrontPeer;
+
+static A7m4FrontPeer a7m4_front_peer = {
+    .media_mask = 0x02,
+};
+
+static uint16_t a7m4_crc16_ccitt(const uint8_t *buf, size_t len)
+{
+    uint16_t crc = 0xFFFF;
+
+    for (size_t i = 0; i < len; i++) {
+        uint8_t b = buf[i];
+        for (int bit = 0; bit < 8; bit++) {
+            bool xor_poly = ((crc >> 15) != (b >> 7));
+            crc = (uint16_t)(crc << 1);
+            if (xor_poly) {
+                crc ^= 0x1021;
+            }
+            b <<= 1;
+        }
+    }
+    return crc;
+}
+
+static int64_t a7m4_days_from_civil(int y, unsigned m, unsigned d)
+{
+    int64_t yr = y - (m <= 2);
+    int64_t era = (yr >= 0 ? yr : yr - 399) / 400;
+    unsigned yoe = (unsigned)(yr - era * 400);
+    unsigned doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1;
+    unsigned doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+
+    return era * 146097 + (int64_t)doe - 719468;
+}
+
+static void a7m4_front_rtc_ensure_init(A7m4FrontPeer *p)
+{
+    if (!p->rtc_inited) {
+        int64_t virt_sec = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / NANOSECONDS_PER_SECOND;
+        p->rtc_base_sec = (int64_t)time(NULL) - virt_sec;
+        p->rtc_inited = true;
+    }
+}
+
+static void a7m4_front_rtc_read(A7m4FrontPeer *p, uint8_t out[6])
+{
+    a7m4_front_rtc_ensure_init(p);
+    int64_t virt_sec = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / NANOSECONDS_PER_SECOND;
+    time_t now = (time_t)(p->rtc_base_sec + virt_sec);
+    struct tm tm;
+
+    gmtime_r(&now, &tm);
+    int yr = tm.tm_year + 1900;
+    out[0] = (uint8_t)((yr >= 2000 && yr <= 2255) ? (yr - 2000) : 26);
+    out[1] = (uint8_t)(tm.tm_mon + 1);
+    out[2] = (uint8_t)tm.tm_mday;
+    out[3] = (uint8_t)tm.tm_hour;
+    out[4] = (uint8_t)tm.tm_min;
+    out[5] = (uint8_t)tm.tm_sec;
+}
+
+static void a7m4_front_rtc_set(A7m4FrontPeer *p, const uint8_t in[6])
+{
+    int yr = 2000 + in[0];
+    unsigned mon = in[1], day = in[2], hr = in[3], mn = in[4], sc = in[5];
+
+    if (mon < 1 || mon > 12 || day < 1 || day > 31 || hr > 23 || mn > 59 || sc > 59) {
+        return;
+    }
+    int64_t target = a7m4_days_from_civil(yr, mon, day) * 86400LL +
+                     (int64_t)hr * 3600LL + (int64_t)mn * 60LL + (int64_t)sc;
+    int64_t virt_sec = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / NANOSECONDS_PER_SECOND;
+    p->rtc_base_sec = target - virt_sec;
+    p->rtc_inited = true;
+}
+
+static void a7m4_cp_front_build_pkt(A7m4FrontPeer *p, uint8_t pkt[256])
+{
+    uint32_t m = p->media_mask & 0x7U;
+    uint8_t hold = p->rm_hold & (uint8_t)m;
+
+    memset(pkt, 0, 256);
+
+    /* Half 0 (0x00..0x7F): magic 0x20 + RM + power/battery + live RTC + CAkey + CRC16 */
+    pkt[0x00] = 0x20;
+    pkt[0x02] = (uint8_t)((m << 4) | hold);           /* bits 4..6 port_state, bits 0..2 hold */
+    pkt[0x03] = p->ctrl_echo;                         /* control/LED ACK echo */
+    pkt[0x04] = 0xFF;                                 /* supply ADC > 0x51 (FUN_00af22c2) */
+    pkt[0x05] = 0x40;                                 /* safe < 0xC4 (avoids 12-tick batt fault) */
+    pkt[0x06] = 0x02;                                 /* RTC valid (FUN_00af543e -> flag 1) */
+    a7m4_front_rtc_read(p, pkt + 0x07);               /* binary Y-2000, M, D, h, m, s */
+    if (p->hs_valid) {
+        memcpy(pkt + 0x15, p->hs_echo, 7);            /* boot/power-off handshake slot 0x2B ACK */
+    }
+    stw_le_p(pkt + 0x1C, (uint16_t)a7m4_cp_front_word); /* 0x0601 idle: 7 Front switches */
+    if (p->shutdown_ack) {
+        pkt[0x1E] |= 0x80;                            /* shutdown ACK (tx[0x1B] bit 7) */
+    }
+    if (p->service_ack) {
+        stw_le_p(pkt + 0x28, 0x0001);                 /* service/EEPROM slot 0x13 ACK */
+    }
+    pkt[0x3B] = 0x53;                                 /* normal (0x10) | single-body (0x40) | auth (0x03) */
+    stw_le_p(pkt + 0x3D, 940);                        /* main batt ADC > max bar 906 (0x280028) */
+    pkt[0x3F] = 0x44;                                 /* InfoLithium Batt 1 valid + % mode */
+    pkt[0x40] = 0x00;                                 /* Batt 1 status normal */
+    pkt[0x41] = 100;                                  /* Batt 1 100% (0x280029 [30,40,60,86]) */
+    pkt[0x62] = 0x01;                                 /* AC/external power bit 0 */
+    stw_le_p(pkt + 0x7E, a7m4_crc16_ccitt(pkt, 0x7E));
+
+    /* Half 1 (0x80..0xFF): magic 0x60 + CRC16 */
+    pkt[0x80] = 0x60;
+    stw_le_p(pkt + 0xFE, a7m4_crc16_ccitt(pkt + 0x80, 0x7E));
+}
+
+static void a7m4_cp_front_parse_tx0(A7m4FrontPeer *p, const uint8_t tx[128])
+{
+    uint16_t got = lduw_le_p(tx + 0x7E);
+    uint16_t exp = a7m4_crc16_ccitt(tx, 0x7E);
+    uint32_t m = p->media_mask & 0x7U;
+
+    if (got != exp) {
+        return;
+    }
+    /* SetRMDATAHold (slots 8,9,10): latch hold bits 0..2 while slot is present */
+    p->rm_hold = (uint8_t)((p->rm_hold | (tx[0x02] & 0x7U)) & m);
+    if (tx[0x02] != p->last_tx2) {
+        p->last_tx2 = tx[0x02];
+        error_printf("sony-a7m4-cp: SIO5 tx[2]=0x%02x -> hold=0x%x\n",
+                     tx[0x02], p->rm_hold);
+    }
+    /* Control/LED flags echo (slots 2,3) */
+    p->ctrl_echo = tx[0x03] & 0x81U;
+    /* RTC Set command (slot 4) */
+    if (tx[0x04] == 0x02) {
+        a7m4_front_rtc_set(p, tx + 0x05);
+    }
+    /* Boot/power-off handshake (slot 0x2B) */
+    if (tx[0x13] & 0x01) {
+        memcpy(p->hs_echo, tx + 0x14, 7);
+        p->hs_valid = true;
+    }
+    /* Power-off / sleep ACK (tx[0x1B] bit 7) */
+    if (tx[0x1B] & 0x80) {
+        p->shutdown_ack = true;
+    }
+    /* Optional service/EEPROM command (slot 0x13) */
+    bool svc_nz = false;
+    for (unsigned i = 0x25; i <= 0x33; i++) {
+        if (tx[i] != 0) {
+            svc_nz = true;
+            break;
+        }
+    }
+    p->service_ack = svc_nz;
+}
+
+/* Hook for upstream cp_siox_fire (cp-sio-window=on + cp-sio-xfer=on) on SIO ch 5 */
+static bool a7m4_cp_sio_peer_exchange(unsigned ch, uint8_t *w, unsigned len)
+{
+    A7m4FrontPeer *p = &a7m4_front_peer;
+    uint8_t tx[128];
+
+    if (!a7m4_cp_machine || ch != 5 || len != 0x80) {
+        return false;
+    }
+    memcpy(tx, w, 0x80);
+    if (tx[0] == 0x21) {
+        /* Full-duplex: shift out current state while receiving TX; parse TX for next frame */
+        a7m4_cp_front_build_pkt(p, p->rx_buf);
+        memcpy(w, p->rx_buf, 0x80);
+        a7m4_cp_front_parse_tx0(p, tx);
+        p->exchanges++;
+        if (p->exchanges <= 4 || p->exchanges % 500 == 0) {
+            error_printf("sony-a7m4-cp: SIO5 front exchange #%u (mask=0x%x hold=0x%x "
+                         "front=0x%03x hs=%d)\n",
+                         p->exchanges, p->media_mask, p->rm_hold,
+                         a7m4_cp_front_word, p->hs_valid);
+        }
+        return true;
+    }
+    if (tx[0] == 0x61) {
+        memcpy(w, p->rx_buf + 0x80, 0x80);
+        return true;
+    }
+    if (tx[0] == 0x31) {
+        /* 1-block async TLV exchange (FUN_006984b2): empty valid 0x30 reply */
+        memset(w, 0, 0x80);
+        w[0] = 0x30;
+        stw_le_p(w + 0x7E, a7m4_crc16_ccitt(w, 0x7E));
+        return true;
+    }
+    if (tx[0] == 0x41) {
+        /* Bulk memory read/write block (FUN_00af93da): valid 0x40 reply */
+        memset(w, 0, 0x80);
+        w[0] = 0x40;
+        w[5] = 0x01;
+        stw_le_p(w + 0x7E, a7m4_crc16_ccitt(w, 0x7E));
+        return true;
+    }
+    return false;
+}
+
+static void sony_a7m4_cp_get_front_media_mask(Object *obj, Visitor *v, const char *name,
+                                              void *opaque, Error **errp)
+{
+    uint32_t m = a7m4_front_peer.media_mask;
+
+    visit_type_uint32(v, name, &m, errp);
+}
+
+static void sony_a7m4_cp_set_front_media_mask(Object *obj, Visitor *v, const char *name,
+                                              void *opaque, Error **errp)
+{
+    uint32_t m;
+
+    if (!visit_type_uint32(v, name, &m, errp)) {
+        return;
+    }
+    if ((m & 1U) && (m & 4U)) {
+        error_setg(errp, "cp-front-media-mask: RM1 (CFX) and RM3 (SD1) are mutually exclusive");
+        return;
+    }
+    a7m4_front_peer.media_mask = m & 0x7U;
+    /* Hardware auto-clears hold latch on any removed slot */
+    a7m4_front_peer.rm_hold &= (uint8_t)a7m4_front_peer.media_mask;
 }
 
 #define A7M4_VFXMIX_NUM        3
@@ -1010,6 +1242,13 @@ static void sony_a7m4_cp_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "cp-link-generic",
                                           "[a7m4] address-translating DMAC list copier over cp-link "
                                           "for the ILCE-7M4 ring geometry (default off)");
+    object_class_property_add(oc, "cp-front-media-mask", "uint32",
+                              sony_a7m4_cp_get_front_media_mask,
+                              sony_a7m4_cp_set_front_media_mask, NULL, NULL);
+    object_class_property_set_description(oc, "cp-front-media-mask",
+                                          "[a7m4] Front sub-MCU RM present bitmask: bit 0 = RM1 "
+                                          "(Slot 1 CFexpress), bit 1 = RM2 (Slot 2 SD), bit 2 = "
+                                          "RM3 (Slot 1 SD); default 2");
 }
 
 static const TypeInfo sony_a7m4_cp_machine_type = {

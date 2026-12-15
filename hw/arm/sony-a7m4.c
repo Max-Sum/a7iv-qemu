@@ -19,23 +19,39 @@
  */
 
 /* ---- SCU read/write hooks (card detect + upm.ko DFS handshake) ---- */
+static bool a7m4_ap_machine;
 static bool a7m4_sd_slots;
-static bool a7m4_sd_inserted[2];
+static SDBus *a7m4_sd_bus[2];
+static DeviceState *a7m4_ap_gpio_dev;
 
 static void a7m4_scu_read_hook(A6700Regs *s, hwaddr abs, uint32_t *v)
 {
-    if (a7m4_sd_slots && abs == A6700_SCU_MEDIA_DETECT) {
+    if (a7m4_ap_machine && !a6700_sd_detect && abs == A6700_SCU_MEDIA_DETECT) {
         /*
          * Dual-slot SD card detect in SCU 0xF1388F44 (active low, ported from sony-fx2):
          *   bit 24 = mmc0 / Slot 2 CD (0 = inserted, 1 = empty), bit 25 = mmc0 WP (0 = rw)
          *   bit 26 = mmc1 / Slot 1 CD (0 = inserted, 1 = empty), bit 27 = mmc1 WP (0 = rw)
+         * Queried live from SDBus so runtime eject/insert updates immediately;
+         * always driven on sony-a7m4 (even when sd-slots=off) so zeroed SCU RAM
+         * never reports phantom SD cards.
          */
+        bool ins0 = a7m4_sd_bus[0] && sdbus_get_inserted(a7m4_sd_bus[0]);
+        bool ro0 = ins0 && sdbus_get_readonly(a7m4_sd_bus[0]);
+        bool ins1 = a7m4_sd_bus[1] && sdbus_get_inserted(a7m4_sd_bus[1]);
+        bool ro1 = ins1 && sdbus_get_readonly(a7m4_sd_bus[1]);
+
         *v &= ~(BIT(24) | BIT(25) | BIT(26) | BIT(27));
-        if (!a7m4_sd_inserted[0]) {
+        if (!ins0) {
             *v |= BIT(24);
         }
-        if (!a7m4_sd_inserted[1]) {
+        if (ro0) {
+            *v |= BIT(25);
+        }
+        if (!ins1) {
             *v |= BIT(26);
+        }
+        if (ro1) {
+            *v |= BIT(27);
         }
     }
 }
@@ -607,37 +623,38 @@ static void sony_a7m4_set_key(Object *obj, const char *value, Error **errp)
  *     PHY link 0xF11201B8 (bit 1), SPI 0xAE (INTID 206), domain 0004:00.
  */
 typedef struct A7m4PcieParams {
-    const char *name;
-    const char *bus;
-    const char *path;
-    hwaddr dbi, dbi_size;
-    hwaddr cfg, cfg_size;
-    hwaddr phy_link;
+    const char *name, *bus, *path;
+    hwaddr dbi, dbi_size, cfg, cfg_size, phy_base;
     int spi;
+    unsigned num_lanes;
     bool msi;
 } A7m4PcieParams;
 
 static const A7m4PcieParams a7m4_pcie_n_params = {
     "a7m4-pcie-n", "pcie-n", "0004:00", 0xF6400000ULL, 0x380000, 0xC0000000ULL, 0x20000,
-    0xF11201B8ULL, 0xae, false,
+    0xF1100000ULL, 0xae, 1, false,
 };
 
 static const A7m4PcieParams a7m4_pcie_m0_params = {
     "a7m4-pcie-m0", "pcie-m0", "0001:00", 0xF6800000ULL, 0x380000, 0xC8010000ULL, 0x20000,
-    0xF11601B8ULL, 0xa8, true,
+    0xF1140000ULL, 0xa8, 2, true,
 };
 
-#define TYPE_A7M4_PCIE       "a7m4-pcie"
-#define A7M4_PCIE_MSI_ADDR_LO 0x820
-#define A7M4_PCIE_MSI_ADDR_HI 0x824
-#define A7M4_PCIE_MSI_ENABLE  0x828
-#define A7M4_PCIE_MSI_MASK    0x82c
-#define A7M4_PCIE_MSI_STATUS  0x830
+#define TYPE_A7M4_PCIE         "a7m4-pcie"
+#define A7M4_PCIE_MSI_ADDR_LO  0x820
+#define A7M4_PCIE_MSI_ADDR_HI  0x824
+#define A7M4_PCIE_MSI_ENABLE   0x828
+#define A7M4_PCIE_MSI_MASK     0x82c
+#define A7M4_PCIE_MSI_STATUS   0x830
+#define A7M4_PCIE_DBI_RO_WR_EN 0x8bc
+#define A7M4_PCIE_EXP_CAP      0x70
+#define A7M4_PCIE_PHY_WRAP_OFF 0x20000ULL
+#define A7M4_PCIE_PHY_OVRD_OFF 0x0003CULL
 
 typedef struct A7m4PcieState {
     PCIHostState parent_obj;
     const A7m4PcieParams *p;
-    MemoryRegion dbi, cfg, io, msi_trap;
+    MemoryRegion dbi, cfg, io, msi_trap, phy_wrap, phy_ovrd;
     uint8_t own[0x1000];
     uint32_t viewport;
     uint32_t atu[8][7];        /* ctrl1 ctrl2 lbase ubase limit ltarget utarget */
@@ -645,6 +662,13 @@ typedef struct A7m4PcieState {
     int level[4];
     uint32_t msi_status;
     bool msi_warned;
+    /* Synopsys PCIe PHY + Sony glue wrapper state */
+    uint32_t phy_ovrd_in;      /* +0x0003C SUP_DIG_LVL_OVRD_IN (reset 0x10 -> 0x310 w/ vboost=4) */
+    uint32_t phy_rst;          /* +0x20018 bit 29: PHY reset */
+    uint32_t phy_sram;         /* +0x200AC bit 0: sram_bypass, bit 1: ext_ld_done */
+    uint32_t phy_app_ctl;      /* +0x201AC bit 2: app_ltssm_enable, [7:4] dev_type, bit 10 Gen3 */
+    uint32_t phy_irq[4];       /* +0x2026C..+0x20278 wrapper IRQ status/clear/masks */
+    uint32_t phy_misc;         /* +0x20380 bit 1: PERSTN_MASK, bit 4: CLKREQ_FW, bit 6: RO dis */
 } A7m4PcieState;
 
 OBJECT_DECLARE_SIMPLE_TYPE(A7m4PcieState, A7M4_PCIE)
@@ -664,6 +688,48 @@ static void a7m4_le_put(uint8_t *p, uint64_t v, unsigned size)
     for (unsigned i = 0; i < size; i++) {
         p[i] = v >> (8 * i);
     }
+}
+
+static PCIDevice *a7m4_pcie_endpoint(const A7m4PcieState *s)
+{
+    return s->parent_obj.bus ? pci_find_device(s->parent_obj.bus, 0, 0) : NULL;
+}
+
+static bool a7m4_pcie_link_up(const A7m4PcieState *s)
+{
+    if (!a7m4_pcie_endpoint(s)) {
+        return false;
+    }
+    return (s->phy_app_ctl & BIT(2)) &&  /* app_ltssm_enable */
+           (s->phy_misc & BIT(1)) &&     /* PERSTN_MASK */
+           !(s->phy_misc & BIT(4)) &&    /* !CLKREQ_FW */
+           !(s->phy_rst & BIT(29));      /* !PHY_POWERDOWN */
+}
+
+static uint16_t a7m4_pcie_lnksta_ro(const A7m4PcieState *s)
+{
+    PCIDevice *ep = a7m4_pcie_endpoint(s);
+    uint32_t rc_cap, ep_cap;
+    uint16_t speed, width;
+
+    if (!ep || !a7m4_pcie_link_up(s)) {
+        return 0;
+    }
+    rc_cap = a7m4_le_get(&s->own[A7M4_PCIE_EXP_CAP + PCI_EXP_LNKCAP], 4);
+    speed = rc_cap & PCI_EXP_LNKCAP_SLS;
+    width = (rc_cap & PCI_EXP_LNKCAP_MLW) >> 4;
+    if (ep->exp.exp_cap) {
+        ep_cap = pci_get_long(ep->config + ep->exp.exp_cap + PCI_EXP_LNKCAP);
+        speed = MIN(speed, (uint16_t)(ep_cap & PCI_EXP_LNKCAP_SLS));
+        width = MIN(width, (uint16_t)((ep_cap & PCI_EXP_LNKCAP_MLW) >> 4));
+    }
+    return PCI_EXP_LNKSTA_DLLLA | (width << 4) | speed;
+}
+
+static bool a7m4_pcie_ro_wr_en(const A7m4PcieState *s)
+{
+    return ((a7m4_le_get(&s->own[A7M4_PCIE_DBI_RO_WR_EN], 4) & BIT(0)) != 0) &&
+           ((s->phy_misc & BIT(6)) == 0);
 }
 
 static void a7m4_pcie_update_irq(A7m4PcieState *s)
@@ -725,7 +791,7 @@ static uint64_t a7m4_pcie_dbi_read(void *opaque, hwaddr off, unsigned size)
     A7m4PcieState *s = opaque;
 
     if (off == 0x72c) {
-        return 0x10;
+        return a7m4_pcie_link_up(s) ? 0x10u : 0x0u;
     }
     if (off == 0x900) {
         return s->viewport;
@@ -744,10 +810,70 @@ static uint64_t a7m4_pcie_dbi_read(void *opaque, hwaddr off, unsigned size)
         return s->msi_status;
     }
     if (off + size <= sizeof(s->own)) {
+        if (off < A7M4_PCIE_EXP_CAP + PCI_EXP_LNKSTA + 2 &&
+            off + size > A7M4_PCIE_EXP_CAP + PCI_EXP_LNKSTA) {
+            uint16_t cur = a7m4_le_get(&s->own[A7M4_PCIE_EXP_CAP + PCI_EXP_LNKSTA], 2);
+            uint16_t live = (cur & 0xC000u) | a7m4_pcie_lnksta_ro(s);
+            a7m4_le_put(&s->own[A7M4_PCIE_EXP_CAP + PCI_EXP_LNKSTA], live, 2);
+        }
         return a7m4_le_get(&s->own[off], size);
     }
     qemu_log_mask(LOG_UNIMP, "%s: dbi read 0x%" HWADDR_PRIx "\n", s->p->name, off);
     return 0;
+}
+
+static void a7m4_pcie_cfg_byte_write(A7m4PcieState *s, hwaddr addr, uint8_t val,
+                                     bool ro_wr)
+{
+    uint8_t wmask = 0xFF, w1cmask = 0x00;
+
+    if (!ro_wr) {
+        switch (addr) {
+        case PCI_VENDOR_ID ... PCI_DEVICE_ID + 1:
+        case PCI_REVISION_ID ... PCI_CLASS_DEVICE + 1:
+        case PCI_HEADER_TYPE:
+        case PCI_CAPABILITY_LIST:
+        case A7M4_PCIE_EXP_CAP ... A7M4_PCIE_EXP_CAP + PCI_EXP_DEVCAP + 3:
+        case A7M4_PCIE_EXP_CAP + PCI_EXP_LNKCAP ... A7M4_PCIE_EXP_CAP + PCI_EXP_LNKCAP + 3:
+        case A7M4_PCIE_EXP_CAP + PCI_EXP_SLTCAP ... A7M4_PCIE_EXP_CAP + PCI_EXP_SLTCAP + 3:
+        case A7M4_PCIE_EXP_CAP + PCI_EXP_DEVCAP2 ... A7M4_PCIE_EXP_CAP + PCI_EXP_DEVCAP2 + 3:
+        case A7M4_PCIE_EXP_CAP + PCI_EXP_LNKCAP2 ... A7M4_PCIE_EXP_CAP + PCI_EXP_LNKCAP2 + 3:
+            wmask = 0x00;
+            break;
+        case PCI_STATUS:
+            wmask = 0x00;
+            break;
+        case PCI_STATUS + 1:
+            wmask = 0x00;
+            w1cmask = 0xF9; /* Parity/Abort/SERR W1C */
+            break;
+        case A7M4_PCIE_EXP_CAP + PCI_EXP_DEVSTA:
+            wmask = 0x00;
+            w1cmask = 0x0F; /* CED/NFED/FED/URD */
+            break;
+        case A7M4_PCIE_EXP_CAP + PCI_EXP_DEVSTA + 1:
+            wmask = 0x00;
+            break;
+        case A7M4_PCIE_EXP_CAP + PCI_EXP_LNKSTA:
+            wmask = 0x00;
+            break;
+        case A7M4_PCIE_EXP_CAP + PCI_EXP_LNKSTA + 1:
+            wmask = 0x00;
+            w1cmask = 0xC0; /* LBMS/LABS W1C; DLLLA & lower bits RO */
+            break;
+        case A7M4_PCIE_EXP_CAP + PCI_EXP_SLTSTA:
+            wmask = 0x00;
+            w1cmask = 0x1F;
+            break;
+        case A7M4_PCIE_EXP_CAP + PCI_EXP_SLTSTA + 1:
+            wmask = 0x00;
+            w1cmask = 0x01;
+            break;
+        default:
+            break;
+        }
+    }
+    s->own[addr] = (s->own[addr] & ~(wmask | (val & w1cmask))) | (val & wmask);
 }
 
 static void a7m4_pcie_dbi_write(void *opaque, hwaddr off, uint64_t val,
@@ -767,7 +893,10 @@ static void a7m4_pcie_dbi_write(void *opaque, hwaddr off, uint64_t val,
         s->msi_status &= ~val;
         a7m4_pcie_update_irq(s);
     } else if (off + size <= sizeof(s->own)) {
-        a7m4_le_put(&s->own[off], val, size);
+        bool ro_wr = a7m4_pcie_ro_wr_en(s);
+        for (unsigned i = 0; i < size; i++) {
+            a7m4_pcie_cfg_byte_write(s, off + i, (uint8_t)(val >> (8 * i)), ro_wr);
+        }
         if (s->p->msi && off >= A7M4_PCIE_MSI_ADDR_LO &&
             off < A7M4_PCIE_MSI_MASK + 4) {
             qemu_log_mask(LOG_UNIMP, "%s: msi reg 0x%" HWADDR_PRIx " = 0x%" PRIx64 "\n",
@@ -792,6 +921,9 @@ static PCIDevice *a7m4_pcie_cfg_target(A7m4PcieState *s, hwaddr off, uint32_t *r
 {
     hwaddr cpu = s->p->cfg + off;
 
+    if (!a7m4_pcie_link_up(s)) {
+        return NULL;
+    }
     for (int i = 0; i < 8; i++) {
         uint32_t *r = s->atu[i];
         uint64_t base = r[2] | (uint64_t)r[3] << 32;
@@ -804,7 +936,7 @@ static PCIDevice *a7m4_pcie_cfg_target(A7m4PcieState *s, hwaddr off, uint32_t *r
 
             *reg = cpu - base;
             if (bus == s->own[PCI_SECONDARY_BUS] && devfn == 0) {
-                return pci_find_device(s->parent_obj.bus, 0, 0);
+                return a7m4_pcie_endpoint(s);
             }
             qemu_log_mask(LOG_GUEST_ERROR, "%s: config bus %u devfn 0x%x reg 0x%x: "
                           "no device (secondary bus %u)\n", s->p->name, bus, devfn,
@@ -846,6 +978,176 @@ static const MemoryRegionOps a7m4_pcie_cfg_ops = {
     .valid = { .min_access_size = 1, .max_access_size = 4 },
 };
 
+static uint64_t a7m4_pcie_phy_ovrd_read(void *opaque, hwaddr off, unsigned size)
+{
+    A7m4PcieState *s = opaque;
+
+    return (s->phy_ovrd_in >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+}
+
+static void a7m4_pcie_phy_ovrd_write(void *opaque, hwaddr off, uint64_t val,
+                                     unsigned size)
+{
+    A7m4PcieState *s = opaque;
+    unsigned shift = (off & 3) * 8;
+    uint32_t mask = (size == 4) ? 0xFFFFFFFFu : ((1u << (size * 8)) - 1u) << shift;
+
+    s->phy_ovrd_in = (s->phy_ovrd_in & ~mask) | (((uint32_t)val << shift) & mask);
+}
+
+static const MemoryRegionOps a7m4_pcie_phy_ovrd_ops = {
+    .read = a7m4_pcie_phy_ovrd_read,
+    .write = a7m4_pcie_phy_ovrd_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static uint64_t a7m4_pcie_phy_wrap_read(void *opaque, hwaddr off, unsigned size)
+{
+    A7m4PcieState *s = opaque;
+    hwaddr word = off & ~3ULL;
+    uint32_t v = 0;
+
+    switch (word) {
+    case 0x018:
+        v = s->phy_rst;
+        break;
+    case 0x0AC:
+        /* bit 2 (sram_init_done, RO) asserts once sram_bypass (bit 0) is clear */
+        v = (s->phy_sram & 0x3u) | ((s->phy_sram & BIT(0)) ? 0u : BIT(2));
+        break;
+    case 0x1AC:
+        v = s->phy_app_ctl;
+        break;
+    case 0x1B8:
+        v = a7m4_pcie_link_up(s) ? BIT(1) : 0u;
+        break;
+    case 0x268:
+        /* PM_LTSSM_STATE [20:15]: 0x11 = S_L0 when link up, 0x00 = S_DETECT_QUIET */
+        v = a7m4_pcie_link_up(s) ? (0x11u << 15) : 0u;
+        break;
+    case 0x26C ... 0x278:
+        v = s->phy_irq[(word - 0x26C) >> 2];
+        break;
+    case 0x380:
+        v = s->phy_misc;
+        break;
+    case 0x38C:
+        /* Lane busy status: 0 once PHY is out of reset and isolation */
+        v = ((s->phy_rst & BIT(29)) || (s->phy_misc & BIT(4)))
+            ? ((1u << s->p->num_lanes) - 1u) : 0u;
+        break;
+    default:
+        break;
+    }
+    return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+}
+
+static void a7m4_pcie_phy_wrap_write(void *opaque, hwaddr off, uint64_t val,
+                                     unsigned size)
+{
+    A7m4PcieState *s = opaque;
+    hwaddr word = off & ~3ULL;
+    unsigned shift = (off & 3) * 8;
+    uint32_t mask = (size == 4) ? 0xFFFFFFFFu : ((1u << (size * 8)) - 1u) << shift;
+    uint32_t v = ((uint32_t)val << shift) & mask;
+    uint32_t *reg = NULL;
+
+    switch (word) {
+    case 0x018:
+        reg = &s->phy_rst;
+        break;
+    case 0x0AC:
+        s->phy_sram = ((s->phy_sram & ~mask) | v) & 0x3u;
+        return;
+    case 0x1AC:
+        reg = &s->phy_app_ctl;
+        break;
+    case 0x26C:
+    case 0x270:
+        s->phy_irq[(word - 0x26C) >> 2] &= ~v; /* INTERRUPT0/1_STATUS W1C */
+        return;
+    case 0x274:
+    case 0x278:
+        reg = &s->phy_irq[(word - 0x26C) >> 2];
+        break;
+    case 0x380:
+        reg = &s->phy_misc;
+        break;
+    default:
+        return;
+    }
+    *reg = (*reg & ~mask) | v;
+}
+
+static const MemoryRegionOps a7m4_pcie_phy_wrap_ops = {
+    .read = a7m4_pcie_phy_wrap_read,
+    .write = a7m4_pcie_phy_wrap_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static void a7m4_cfx_update_prsnt(bool present)
+{
+    if (!a7m4_ap_gpio_dev) {
+        return;
+    }
+    A6700GpioState *g = A6700_GPIO(a7m4_ap_gpio_dev);
+
+    /*
+     * GPIO 17.20 = /PRSNT for Slot 1 CFexpress (Backup 0xF90853=17, 0xF90854=20;
+     * active low: 0 = present, 1 = absent). Update ext_reset[17] so level persists
+     * across a6700_gpio_reset().
+     */
+    if (present) {
+        g->ext_reset[17] &= ~BIT(20);
+    } else {
+        g->ext_reset[17] |= BIT(20);
+    }
+    qemu_set_irq(qdev_get_gpio_in(a7m4_ap_gpio_dev, 17 * 32 + 20), !present);
+    error_printf("a7m4-media: CFexpress %s (GPIO 17.20=%d)\n",
+                 present ? "present (Gen3 x1)" : "absent", !present);
+}
+
+static void a7m4_pcie_hotplug_pre_plug(HotplugHandler *plug_handler,
+                                       DeviceState *plugged_dev, Error **errp)
+{
+    A7m4PcieState *s = A7M4_PCIE(plug_handler);
+
+    if (s->p == &a7m4_pcie_m0_params &&
+        a7m4_sd_bus[1] && sdbus_get_inserted(a7m4_sd_bus[1])) {
+        error_setg(errp, "sony-a7m4: Combo Slot 1 already holds an SD card "
+                         "(mmc1); CFexpress cannot be plugged simultaneously");
+    }
+}
+
+static void a7m4_pcie_hotplug_plug(HotplugHandler *plug_handler,
+                                   DeviceState *plugged_dev, Error **errp)
+{
+    A7m4PcieState *s = A7M4_PCIE(plug_handler);
+    PCIDevice *ep = PCI_DEVICE(plugged_dev);
+
+    if (s->p == &a7m4_pcie_m0_params) {
+        if (ep->exp.exp_cap) {
+            /* Match CFexpress Type A (PCIe Gen3 x1 = 8 Gbps) so VPG4 checks pass. */
+            pcie_cap_fill_link_ep_usp(ep, QEMU_PCI_EXP_LNK_X1,
+                                      QEMU_PCI_EXP_LNK_8GT, false);
+        }
+        a7m4_cfx_update_prsnt(true);
+    }
+}
+
+static void a7m4_pcie_hotplug_unplug(HotplugHandler *plug_handler,
+                                     DeviceState *plugged_dev, Error **errp)
+{
+    A7m4PcieState *s = A7M4_PCIE(plug_handler);
+
+    qdev_unrealize(plugged_dev);
+    if (s->p == &a7m4_pcie_m0_params) {
+        a7m4_cfx_update_prsnt(false);
+    }
+}
+
 static void a7m4_pcie_set_irq(void *opaque, int pin, int level)
 {
     A7m4PcieState *s = opaque;
@@ -872,8 +1174,8 @@ static int a7m4_pcie_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_a7m4_pcie = {
     .name = "a7m4-pcie",
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .post_load = a7m4_pcie_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8_ARRAY(own, A7m4PcieState, 0x1000),
@@ -882,37 +1184,36 @@ static const VMStateDescription vmstate_a7m4_pcie = {
         VMSTATE_INT32_ARRAY(level, A7m4PcieState, 4),
         VMSTATE_UINT32(msi_status, A7m4PcieState),
         VMSTATE_BOOL(msi_warned, A7m4PcieState),
+        VMSTATE_UINT32(phy_ovrd_in, A7m4PcieState),
+        VMSTATE_UINT32(phy_rst, A7m4PcieState),
+        VMSTATE_UINT32(phy_sram, A7m4PcieState),
+        VMSTATE_UINT32(phy_app_ctl, A7m4PcieState),
+        VMSTATE_UINT32_ARRAY(phy_irq, A7m4PcieState, 4),
+        VMSTATE_UINT32(phy_misc, A7m4PcieState),
         VMSTATE_END_OF_LIST()
     }
 };
 
 static void a7m4_pcie_class_init(ObjectClass *oc, const void *data)
 {
+    HotplugHandlerClass *hc = HOTPLUG_HANDLER_CLASS(oc);
+
     PCI_HOST_BRIDGE_CLASS(oc)->root_bus_path = a7m4_pcie_root_bus_path;
     DEVICE_CLASS(oc)->vmsd = &vmstate_a7m4_pcie;
+    hc->pre_plug = a7m4_pcie_hotplug_pre_plug;
+    hc->plug = a7m4_pcie_hotplug_plug;
+    hc->unplug = a7m4_pcie_hotplug_unplug;
 }
-
-static uint64_t a7m4_pcie_phy_link_read(void *opaque, hwaddr off, unsigned size)
-{
-    return 0x2;
-}
-
-static void a7m4_pcie_phy_link_write(void *opaque, hwaddr off, uint64_t val,
-                                     unsigned size)
-{
-}
-
-static const MemoryRegionOps a7m4_pcie_phy_link_ops = {
-    .read = a7m4_pcie_phy_link_read,
-    .write = a7m4_pcie_phy_link_write,
-    .endianness = DEVICE_LITTLE_ENDIAN,
-};
 
 static const TypeInfo a7m4_pcie_type = {
     .name = TYPE_A7M4_PCIE,
     .parent = TYPE_PCI_HOST_BRIDGE,
     .instance_size = sizeof(A7m4PcieState),
     .class_init = a7m4_pcie_class_init,
+    .interfaces = (InterfaceInfo[]) {
+        { TYPE_HOTPLUG_HANDLER },
+        { }
+    },
 };
 
 static void a7m4_create_pcie(MemoryRegion *sysmem, DeviceState *gic,
@@ -923,10 +1224,16 @@ static void a7m4_create_pcie(MemoryRegion *sysmem, DeviceState *gic,
     PCIBus *bus;
     g_autofree char *dbi = g_strdup_printf("%s-dbi", p->name);
     g_autofree char *cfg = g_strdup_printf("%s-cfg", p->name);
-    g_autofree char *phy = g_strdup_printf("%s-phy-link", p->name);
+    g_autofree char *phy = g_strdup_printf("%s-phy-wrap", p->name);
+    g_autofree char *ovrd = g_strdup_printf("%s-phy-ovrd", p->name);
     g_autofree char *io = g_strdup_printf("%s-io", p->name);
 
     s->p = p;
+    s->phy_ovrd_in = 0x10;           /* real A7 IV reset base -> 0x310 with vboost=4 */
+    s->phy_rst = BIT(29);            /* PHY held in reset until probe deasserts bit 29 */
+    s->phy_sram = BIT(0);            /* sram_bypass=1 until probe clears bit 0 */
+    s->phy_misc = BIT(4) | BIT(6);   /* PHY isolated + DBI RO locked on reset */
+
     s->own[PCI_VENDOR_ID] = 0xc3;
     s->own[PCI_VENDOR_ID + 1] = 0x16;
     s->own[PCI_DEVICE_ID] = 0xcd;
@@ -934,6 +1241,26 @@ static void a7m4_create_pcie(MemoryRegion *sysmem, DeviceState *gic,
     s->own[PCI_CLASS_DEVICE] = 0x04;
     s->own[PCI_CLASS_DEVICE + 1] = 0x06;
     s->own[PCI_HEADER_TYPE] = PCI_HEADER_TYPE_BRIDGE;
+    a7m4_le_put(&s->own[PCI_STATUS], PCI_STATUS_CAP_LIST, 2);
+    s->own[PCI_CAPABILITY_LIST] = A7M4_PCIE_EXP_CAP;
+
+    /* PCIe Capability v2 (Root Port) at 0x70; LNKSTA RO bits are computed dynamically */
+    s->own[A7M4_PCIE_EXP_CAP + PCI_CAP_LIST_ID] = PCI_CAP_ID_EXP;
+    s->own[A7M4_PCIE_EXP_CAP + PCI_CAP_LIST_NEXT] = 0x00;
+    a7m4_le_put(&s->own[A7M4_PCIE_EXP_CAP + PCI_EXP_FLAGS],
+                2u | (PCI_EXP_TYPE_ROOT_PORT << 4), 2);     /* 0x0042 */
+    a7m4_le_put(&s->own[A7M4_PCIE_EXP_CAP + PCI_EXP_DEVCAP],
+                0x00008001u, 4);                            /* 256B MPS, RBER */
+    a7m4_le_put(&s->own[A7M4_PCIE_EXP_CAP + PCI_EXP_LNKCAP],
+                0x00100003u | (p->num_lanes << 4), 4);      /* Gen3, x{1,2}, DLLLARC */
+    a7m4_le_put(&s->own[A7M4_PCIE_EXP_CAP + PCI_EXP_LNKSTA], 0, 2);
+    a7m4_le_put(&s->own[A7M4_PCIE_EXP_CAP + PCI_EXP_DEVCAP2],
+                0x0000001fu, 4);                            /* Comp TMO Ranges A-D + disable */
+    a7m4_le_put(&s->own[A7M4_PCIE_EXP_CAP + PCI_EXP_LNKCAP2],
+                0x0000000eu, 4);                            /* 2.5 / 5.0 / 8.0 GT/s */
+    a7m4_le_put(&s->own[A7M4_PCIE_EXP_CAP + PCI_EXP_LNKCTL2],
+                0x0003u, 2);                                /* Target speed Gen3 */
+
     s->irq = qdev_get_gpio_in(gic, p->spi);
     memory_region_init_io(&s->dbi, OBJECT(host), &a7m4_pcie_dbi_ops, s, dbi,
                           p->dbi_size);
@@ -941,13 +1268,14 @@ static void a7m4_create_pcie(MemoryRegion *sysmem, DeviceState *gic,
     memory_region_init_io(&s->cfg, OBJECT(host), &a7m4_pcie_cfg_ops, s, cfg,
                           p->cfg_size);
     memory_region_add_subregion_overlap(sysmem, p->cfg, &s->cfg, 1);
-    {
-        MemoryRegion *link = g_new0(MemoryRegion, 1);
-
-        memory_region_init_io(link, OBJECT(host), &a7m4_pcie_phy_link_ops, s,
-                              phy, 4);
-        memory_region_add_subregion_overlap(sysmem, p->phy_link, link, 1);
-    }
+    memory_region_init_io(&s->phy_wrap, OBJECT(host), &a7m4_pcie_phy_wrap_ops, s,
+                          phy, 0x1000);
+    memory_region_add_subregion_overlap(sysmem, p->phy_base + A7M4_PCIE_PHY_WRAP_OFF,
+                                        &s->phy_wrap, 1);
+    memory_region_init_io(&s->phy_ovrd, OBJECT(host), &a7m4_pcie_phy_ovrd_ops, s,
+                          ovrd, 4);
+    memory_region_add_subregion_overlap(sysmem, p->phy_base + A7M4_PCIE_PHY_OVRD_OFF,
+                                        &s->phy_ovrd, 1);
     if (p->msi) {
         g_autofree char *trap = g_strdup_printf("%s-msi-trap", p->name);
 
@@ -962,11 +1290,14 @@ static void a7m4_create_pcie(MemoryRegion *sysmem, DeviceState *gic,
     s->parent_obj.bus = bus;
     pci_bus_irqs(bus, a7m4_pcie_set_irq, s, 4);
     pci_bus_map_irqs(bus, a7m4_pcie_map_irq);
-    sysbus_realize_and_unref(SYS_BUS_DEVICE(host), &error_fatal);
+    /* Realize host first so it has a canonical QOM path before setting the link. */
+    sysbus_realize(SYS_BUS_DEVICE(host), &error_fatal);
+    qbus_set_hotplug_handler(BUS(bus), OBJECT(host));
+    object_unref(OBJECT(host));
     error_printf("%s: DesignWare RC DBI 0x%" HWADDR_PRIx " cfg 0x%" HWADDR_PRIx
-                 " PHY 0x%" HWADDR_PRIx " SPI %d bus=%s%s\n",
-                 p->name, p->dbi, p->cfg, p->phy_link, p->spi, p->bus,
-                 p->msi ? " (MSI enabled)" : "");
+                 " PHY 0x%" HWADDR_PRIx " (%uL) SPI %d bus=%s%s\n",
+                 p->name, p->dbi, p->cfg, p->phy_base + A7M4_PCIE_PHY_WRAP_OFF,
+                 p->num_lanes, p->spi, p->bus, p->msi ? " (MSI enabled)" : "");
 }
 
 /*
@@ -991,6 +1322,7 @@ static void a7m4_create_sd_slot(DeviceState *gic, MemoryRegion *dma, int ch)
     sysbus_realize_and_unref(SYS_BUS_DEVICE(sdhci), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(sdhci), 0, a7m4_sd_base[ch], 1);
     sysbus_connect_irq(SYS_BUS_DEVICE(sdhci), 0, qdev_get_gpio_in(gic, a7m4_sd_spi[ch]));
+    a7m4_sd_bus[ch] = SD_BUS(qdev_get_child_bus(sdhci, "sd-bus"));
     if (di) {
         DeviceState *card = qdev_new("sd-card");
 
@@ -999,8 +1331,7 @@ static void a7m4_create_sd_slot(DeviceState *gic, MemoryRegion *dma, int ch)
         qdev_prop_set_uint8(card, "ssr-uhs-grade", 3);     /* U3 */
         qdev_prop_set_uint8(card, "ssr-video-class", 30);  /* V30 */
         qdev_prop_set_bit(card, "uhs-i", true);
-        qdev_realize_and_unref(card, qdev_get_child_bus(sdhci, "sd-bus"), &error_fatal);
-        a7m4_sd_inserted[ch] = true;
+        qdev_realize_and_unref(card, BUS(a7m4_sd_bus[ch]), &error_fatal);
     }
     error_printf("a7m4-sd: mmc%d 0x%" HWADDR_PRIx " SPI %d UHS-I, card %s\n",
                  ch, a7m4_sd_base[ch], a7m4_sd_spi[ch],
@@ -1012,6 +1343,11 @@ static void a7m4_ap_init_peripherals(SonyA6700MachineState *ms,
                                      DeviceState *gic,
                                      MemoryRegion *dma)
 {
+    if (a7m4_ap_machine) {
+        a7m4_ap_gpio_dev = ms->gpio_dev;
+        /* Default /PRSNT high (absent) until a CFexpress EP plugs into pcie-m0 */
+        a7m4_cfx_update_prsnt(false);
+    }
     if (a7m4_sd_slots) {
         if (ms->sd_slot) {
             error_report("sony-a7m4: sd-slots=on cannot be combined with legacy sd-slot=on");
@@ -1137,10 +1473,16 @@ static void sony_a7m4_machine_class_init(ObjectClass *oc, const void *data)
                                           "(0xF6400000, SPI 0xAE, bus=pcie-n; default: off)");
 }
 
+static void sony_a7m4_machine_instance_init(Object *obj)
+{
+    a7m4_ap_machine = true;
+}
+
 static const TypeInfo sony_a7m4_machine_type = {
-    .name       = MACHINE_TYPE_NAME("sony-a7m4"),
-    .parent     = MACHINE_TYPE_NAME("sony-a6700"),
-    .class_init = sony_a7m4_machine_class_init,
+    .name          = MACHINE_TYPE_NAME("sony-a7m4"),
+    .parent        = MACHINE_TYPE_NAME("sony-a6700"),
+    .instance_init = sony_a7m4_machine_instance_init,
+    .class_init    = sony_a7m4_machine_class_init,
 };
 
 static void sony_a7m4_machine_register(void)

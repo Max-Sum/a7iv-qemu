@@ -107,7 +107,7 @@ front_media_mask = (1 if cfx else 0) | (2 if sd2 else 0) | (4 if sd1 else 0)
 LOCK = os.environ.get("LOCKSTEP")          # quantum in ns: AP and CP advance in lockstep
 ap_qmp, cp_qmp = sock_dir / "ap-qmp.sock", sock_dir / "cp-qmp.sock"
 ap_env = dict(os.environ, SMP=os.environ.get("SMP", "4"),
-              MACHINE_OPTS=",crypt-window-wait=off,pcie-link-gen3=on,gpio-model=on,cp-stub=on,"
+              MACHINE_OPTS=",crypt-window-wait=on,pcie-link-gen3=on,gpio-model=on,cp-stub=on,"
                            "pcie-ep=on,pciedma=on,cp-link=chl,cp-link-generic=on,dw-i2c=on" + os.environ.get("AP_OPTS", "")
                            + (f",timebase-quantum-ns={LOCK}" if LOCK else ""),
               QEMU_EXTRA=f"-chardev socket,id=chl,path={ap_sock},server=on,wait=off,telnet=off " + os.environ.get("AP_QEMU_EXTRA", "")
@@ -116,8 +116,6 @@ cp_env = dict(os.environ, QEMU_EXTRA=f"-chardev socket,id=chl_2,path={cp_sock},s
               + (f" -icount {os.environ.get('ICOUNT_SHIFT', 'shift=1')},sleep=off -qmp unix:{cp_qmp},server=on,wait=off" if LOCK else ""))
 user_cp_opts = os.environ.get("CP_OPTS", "")
 front_opts = []
-if "cp-front-media=" not in user_cp_opts:
-    front_opts.append("cp-front-media=10000")
 if "cp-front-media-mask=" not in user_cp_opts:
     front_opts.append(f"cp-front-media-mask={front_media_mask}")
 cp_extra = "cp-link=chl_2,cp-link-generic=on,cp-keys=on" + ("," + ",".join(front_opts) if front_opts else "") + (f",timebase-quantum-ns={LOCK}" if LOCK else "") + ("," + user_cp_opts if user_cp_opts else "")
