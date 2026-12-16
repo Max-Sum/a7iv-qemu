@@ -124,6 +124,7 @@ typedef struct A7m4GenPull {
 } A7m4GenPull;
 
 static bool a7m4_link_generic;
+static bool a7m4_link_bell0_seen;
 static struct {
     A7m4GenPull pulls[A7M4_GEN_PULL_MAX];
     unsigned issues[2], aborts;
@@ -132,6 +133,28 @@ static struct {
 static bool a7m4_link_generic_enabled(void)
 {
     return a7m4_link_generic;
+}
+
+static void a7m4_link_bell0(A6700CpStub *stub)
+{
+    if (!a7m4_link_bell0_seen) {
+        /*
+         * First ch-0 BELL is real CP boot asserting P18.3 -> 1. Hold P17.4 high
+         * so AP pcie-if observes ready whether it probes before or after CP
+         * boot (and fires a 0->1 rising edge on INTID 92 if already registered).
+         */
+        a7m4_link_bell0_seen = true;
+        qemu_set_irq(stub->p17_4, 1);
+        a6700_cp_bell_line_edges++;
+        error_printf("a7m4-cp-link: boot BELL ch 0 -> P17.4 high (n %u)\n",
+                     a6700_cp_bell_line_edges);
+        return;
+    }
+    a6700_cp_bell_line_edge(stub);
+    if (a6700_cp_bell_line_edges <= 32 || a6700_cp_bell_line_edges % 100 == 0) {
+        error_printf("a7m4-cp-link: bell-line edge P17.4 (n %u)\n",
+                     a6700_cp_bell_line_edges);
+    }
 }
 
 static bool a7m4_link_generic_get(Object *obj, Error **errp)

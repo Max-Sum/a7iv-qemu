@@ -307,11 +307,12 @@
  #define A6700_PCIEDMA_INTID      198            /* DT pcie_i <0 0xa6 4> [O] */
  #define A6700_PCIEDMA_GIC_INPUT  (A6700_PCIEDMA_INTID - 32)
  
-@@ -15761,6 +15790,18 @@
+@@ -15761,6 +15790,19 @@
   * the LOW/HIGH tail/flag word of one of the four AP ring pages, inside the
   * first MiB of AP DRAM); nothing is written when any part is refused.
   */
 +static bool a7m4_link_generic_enabled(void);
++static void a7m4_link_bell0(A6700CpStub *stub);
 +static bool a7m4_link_apply_write(A6700LinkChardev *l, A6700CpStub *stub,
 +                                  unsigned n, const uint64_t *pa,
 +                                  const uint32_t *len, const uint8_t *data);
@@ -336,7 +337,7 @@
      for (i = 0; i < n; i++) {
          unsigned pg;
          uint32_t woff;
-@@ -16052,6 +16094,9 @@
+@@ -16052,6 +16095,9 @@
          a6700_link_apply_write(l, p[0], p, plen);
          return;
      case A6700_LINK_F_READ_REQ:
@@ -346,6 +347,17 @@
          if (a6700_serve_pull.on && plen == A6700_LINK_READ_REQ_SIZE &&
              p[4] == A6700_LINK_SPACE_AP_DRAM) {
              if (p[5] || p[6] || p[7] || ldl_le_p(p + 20) != 0 ||
+@@ -16105,6 +16151,10 @@
+         }
+         error_printf("a6700-cp-link: BELL ch %u kind %u level %u -> P17.4 "
+                      "(bell %u)\n", p[0], p[1], p[2], l->bells_in);
++        if (a7m4_link_generic_enabled() && p[0] == 0) {
++            a7m4_link_bell0(stub);
++            return;
++        }
+         if (a6700_cp_bell_line && p[0] == 0 && stub->handshake_pulsed) {
+             /* E9864: one BELL = one edge; no latch, hold or guest-memory read */
+             a6700_cp_bell_line_edge(stub);
 @@ -16292,7 +16337,8 @@
      }
      if (space != A6700_LINK_SPACE_CP_RING &&
@@ -416,7 +428,16 @@
  
  static void sony_a6700_init(MachineState *machine)
  {
-@@ -20873,6 +20873,9 @@
+@@ -20484,7 +20542,7 @@
+                          "frame transport (choose one)");
+             exit(1);
+         }
+-        if (!ms->cp_stub) {
++        if (!ms->cp_stub && !a7m4_link_generic_enabled()) {
+             error_report("cp-link requires cp-stub=on: the P17.4 doorbell "
+                          "(INTID 92) and the AP-page allow-list belong to the "
+                          "GPIO-backed CP stub");
+@@ -20873,6 +20931,9 @@
                                qdev_get_gpio_in(gic, ppibase + PPI_TIMER_NS_EL2));
          qdev_connect_gpio_out(cpudev, GTIMER_SEC,
                                qdev_get_gpio_in(gic, ppibase + PPI_TIMER_S_EL1));
@@ -426,6 +447,24 @@
      }
  
      /* Unmodelled SoC windows: low priority, read as zero, every access logged. */
+@@ -20917,7 +20978,16 @@
+         gpio = a6700_create_gpio(sysmem, gic, reset_high);
+ 
+         ms->gpio_dev = gpio;
+-        if (ms->cp_stub) {
++        if (a7m4_link_generic_enabled() && ms->cp_link && *ms->cp_link) {
++            A6700CpStub *cp = g_new0(A6700CpStub, 1);
++
++            cp->as = &address_space_memory;
++            cp->p17_4 = qdev_get_gpio_in(gpio, A6700_GPIO_INT_PORT * 32 + 4);
++            cp->handshake_pulsed = true;
++            error_printf("a7m4-cp-link: direct doorbell P17.4 (no cp-stub timer, "
++                         "no synthetic handshake, no a6700 ring observer)\n");
++            cp_state = cp;
++        } else if (ms->cp_stub) {
+             A6700CpStub *cp = g_new0(A6700CpStub, 1);
+ 
+             cp->as = &address_space_memory;
 @@ -21755,6 +21817,7 @@
              sdhci->dma_ready = a6700_crypt_window_ready;
              sdhci->dma_window = a6700_crypt_window_contains;
