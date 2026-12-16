@@ -1410,6 +1410,233 @@ static void a7m4_create_sd_slot(DeviceState *gic, MemoryRegion *dma, int ch)
                  di ? "inserted (Class 10/U3/V30)" : "absent");
 }
 
+/*
+ * ---- AP Watchdog (Synopsys DW-APB WDT, 0xF1052000, INTID 230/231) ----
+ * Matches Sony linux-oss drivers/misc/wdt.c and include/linux/wdt.h:
+ *   WDT_CR   (+0x00): bit 0 WDT_EN, bit 1 WDT_RMOD_INT, bits 4:2 WDT_RPL
+ *   WDT_TORR (+0x04): bits 3:0 TOP -> timeout = 2^(16 + TOP) ticks @ 4 MHz
+ *   WDT_CCVR (+0x08): RO current down-counter value
+ *   WDT_CRR  (+0x0C): WO restart key 0x76 reloads counter and clears status
+ *   WDT_STAT (+0x10): RO bit 0 WDT_INTSTAT
+ *   WDT_EOI  (+0x14): RO reading clears WDT_INTSTAT and deasserts INTID 230
+ *   WDT_MISC (SCU+0x3A0 = 0xF13883A0): bit 0 WDT_RST_OUT gates guest reset
+ */
+#define TYPE_A7M4_WDT      "a7m4-wdt"
+OBJECT_DECLARE_SIMPLE_TYPE(A7m4WdtState, A7M4_WDT)
+
+#define A7M4_WDT_BASE      0xF1052000ULL
+#define A7M4_WDT_SIZE      0x1000ULL
+#define A7M4_WDT_MISC_PA   0xF13883A0ULL
+#define A7M4_WDT_CLK_HZ    4000000ULL
+#define A7M4_WDT_INT_SPI   (230 - 32)  /* IRQ_WDOG_INT = 230 */
+#define A7M4_WDT_RST_SPI   (231 - 32)  /* IRQ_WDOG     = 231 */
+#define A7M4_WDT_RESTART   0x76u
+
+struct A7m4WdtState {
+    SysBusDevice parent_obj;
+    MemoryRegion iomem;
+    qemu_irq irq_int;
+    qemu_irq irq_rst;
+    QEMUTimer *timer;
+    uint32_t cr;
+    uint32_t torr;
+    uint32_t int_stat;
+    int64_t start_ns;
+    int64_t expire_ns;
+};
+
+static uint64_t a7m4_wdt_period_ticks(const A7m4WdtState *s)
+{
+    return 1ULL << (16 + (s->torr & 0xFu));
+}
+
+static uint64_t a7m4_wdt_period_ns(const A7m4WdtState *s)
+{
+    return muldiv64(a7m4_wdt_period_ticks(s), NANOSECONDS_PER_SECOND,
+                    A7M4_WDT_CLK_HZ);
+}
+
+static void a7m4_wdt_reload(A7m4WdtState *s)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    s->start_ns = now;
+    if (s->cr & 1u) {
+        s->expire_ns = now + (int64_t)a7m4_wdt_period_ns(s);
+        timer_mod(s->timer, s->expire_ns);
+    } else {
+        s->expire_ns = 0;
+        timer_del(s->timer);
+    }
+}
+
+static void a7m4_wdt_expire(void *opaque)
+{
+    A7m4WdtState *s = opaque;
+
+    if (!(s->cr & 1u)) {
+        return;
+    }
+    if ((s->cr & 2u) && !s->int_stat) {
+        /* WDT_RMOD_INT: first timeout asserts pre-timeout IRQ (INTID 230) */
+        s->int_stat = 1;
+        qemu_set_irq(s->irq_int, 1);
+        a7m4_wdt_reload(s);
+        return;
+    }
+    qemu_set_irq(s->irq_rst, 1);
+    if (address_space_ldl_le(&address_space_memory, A7M4_WDT_MISC_PA,
+                             MEMTXATTRS_UNSPECIFIED, NULL) & 1u) {
+        error_printf("a7m4-wdt: timeout with WDT_RST_OUT=1 -> guest reset\n");
+        qemu_system_reset_request(SHUTDOWN_CAUSE_GUEST_RESET);
+        return;
+    }
+    /* WDT_RST_OUT disconnected (watchdog_stop): keep counting without reset */
+    a7m4_wdt_reload(s);
+}
+
+static uint64_t a7m4_wdt_read(void *opaque, hwaddr off, unsigned size)
+{
+    A7m4WdtState *s = opaque;
+
+    switch (off & ~3ULL) {
+    case 0x00:
+        return s->cr;
+    case 0x04:
+        return s->torr;
+    case 0x08: {
+        uint64_t total = a7m4_wdt_period_ticks(s);
+
+        if (!(s->cr & 1u)) {
+            return total & 0xFFFFFFFFu;
+        }
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        int64_t elapsed_ns = MAX(0, now - s->start_ns);
+        uint64_t elapsed_ticks = muldiv64((uint64_t)elapsed_ns, A7M4_WDT_CLK_HZ,
+                                          NANOSECONDS_PER_SECOND);
+        return (elapsed_ticks >= total ? 0 : total - elapsed_ticks) & 0xFFFFFFFFu;
+    }
+    case 0x10:
+        return s->int_stat & 1u;
+    case 0x14:
+        if (s->int_stat) {
+            s->int_stat = 0;
+            qemu_set_irq(s->irq_int, 0);
+        }
+        return 0;
+    case 0xF8:
+        return 0x3130392Au;     /* DW-WDT component version 1.09* */
+    case 0xFC:
+        return 0x44570120u;     /* DW-WDT component type */
+    default:
+        return 0;
+    }
+}
+
+static void a7m4_wdt_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    A7m4WdtState *s = opaque;
+    uint32_t v = (uint32_t)val;
+
+    switch (off & ~3ULL) {
+    case 0x00: {
+        bool was_en = (s->cr & 1u) != 0;
+
+        /* DW-WDT: WDT_EN is sticky once enabled until hardware reset */
+        s->cr = (v & 0x1Fu) | (was_en ? 1u : 0u);
+        if (!was_en && (s->cr & 1u)) {
+            a7m4_wdt_reload(s);
+        }
+        break;
+    }
+    case 0x04:
+        s->torr = v & 0xFu;
+        break;
+    case 0x0C:
+        if ((v & 0xFFu) == A7M4_WDT_RESTART) {
+            s->int_stat = 0;
+            qemu_set_irq(s->irq_int, 0);
+            qemu_set_irq(s->irq_rst, 0);
+            a7m4_wdt_reload(s);
+        }
+        break;
+    default:
+        break;
+    }
+}
+
+static const MemoryRegionOps a7m4_wdt_ops = {
+    .read = a7m4_wdt_read,
+    .write = a7m4_wdt_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static const VMStateDescription vmstate_a7m4_wdt = {
+    .name = TYPE_A7M4_WDT,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(cr, A7m4WdtState),
+        VMSTATE_UINT32(torr, A7m4WdtState),
+        VMSTATE_UINT32(int_stat, A7m4WdtState),
+        VMSTATE_INT64(start_ns, A7m4WdtState),
+        VMSTATE_INT64(expire_ns, A7m4WdtState),
+        VMSTATE_TIMER_PTR(timer, A7m4WdtState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static void a7m4_wdt_reset(DeviceState *dev)
+{
+    A7m4WdtState *s = A7M4_WDT(dev);
+
+    timer_del(s->timer);
+    s->cr = 0;
+    s->torr = 0;
+    s->int_stat = 0;
+    s->start_ns = 0;
+    s->expire_ns = 0;
+    qemu_set_irq(s->irq_int, 0);
+    qemu_set_irq(s->irq_rst, 0);
+}
+
+static void a7m4_wdt_realize(DeviceState *dev, Error **errp)
+{
+    A7m4WdtState *s = A7M4_WDT(dev);
+
+    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, a7m4_wdt_expire, s);
+}
+
+static void a7m4_wdt_init(Object *obj)
+{
+    A7m4WdtState *s = A7M4_WDT(obj);
+
+    memory_region_init_io(&s->iomem, obj, &a7m4_wdt_ops, s, TYPE_A7M4_WDT,
+                          A7M4_WDT_SIZE);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq_int);
+    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq_rst);
+}
+
+static void a7m4_wdt_class_init(ObjectClass *oc, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+
+    dc->desc = "Sony CXD90057 DesignWare APB Watchdog (0xF1052000)";
+    dc->realize = a7m4_wdt_realize;
+    dc->vmsd = &vmstate_a7m4_wdt;
+    device_class_set_legacy_reset(dc, a7m4_wdt_reset);
+}
+
+static const TypeInfo a7m4_wdt_type = {
+    .name = TYPE_A7M4_WDT,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(A7m4WdtState),
+    .instance_init = a7m4_wdt_init,
+    .class_init = a7m4_wdt_class_init,
+};
+
 static void a7m4_ap_init_peripherals(SonyA6700MachineState *ms,
                                      MemoryRegion *sysmem,
                                      DeviceState *gic,
@@ -1424,6 +1651,19 @@ static void a7m4_ap_init_peripherals(SonyA6700MachineState *ms,
         /* AP pbl_tpu (0xF100B000, ch 4 = rear dial) is independent of I2C */
         a7m4_ap_tpu = a6700_create_regs(sysmem, "a7m4-tpu", 0xF100B000ULL,
                                         6 * 0x1000, false);
+        /* AP Watchdog (0xF1052000, IRQ_WDOG_INT=230 / IRQ_WDOG=231) */
+        {
+            DeviceState *wdt = qdev_new(TYPE_A7M4_WDT);
+
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(wdt), &error_fatal);
+            sysbus_mmio_map_overlap(SYS_BUS_DEVICE(wdt), 0, A7M4_WDT_BASE, 1);
+            sysbus_connect_irq(SYS_BUS_DEVICE(wdt), 0,
+                               qdev_get_gpio_in(gic, A7M4_WDT_INT_SPI));
+            sysbus_connect_irq(SYS_BUS_DEVICE(wdt), 1,
+                               qdev_get_gpio_in(gic, A7M4_WDT_RST_SPI));
+            error_printf("a7m4-wdt: DW-APB watchdog at 0x%" HWADDR_PRIx
+                         " INTID 230/231\n", A7M4_WDT_BASE);
+        }
         /*
          * DTB spi0..spi4 (arm,pl022, 0xF1017000..0xF101B000, SPI 193..197).
          * Keep spi0 owned by a6700-spi0 when spi0-link is configured.
@@ -1585,6 +1825,7 @@ static void sony_a7m4_machine_register(void)
 {
     type_register_static(&a7m4_i2c_probe_info);
     type_register_static(&a7m4_pcie_type);
+    type_register_static(&a7m4_wdt_type);
     type_register_static(&sony_a7m4_machine_type);
 }
 

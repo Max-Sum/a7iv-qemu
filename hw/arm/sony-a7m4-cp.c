@@ -1201,12 +1201,232 @@ static void a7m4_cp_init_vfxmix(MemoryRegion *sysmem, DeviceState *gic)
                  A7M4_VFXMIX_SYNC_INT0 + A7M4_VFXMIX_NUM - 1);
 }
 
+/*
+ * ---- CetusSlvsec (0xF3490000), CetusSlvsecMphy (0xF1248000/8100), VPH INTID 0xA0 ----
+ * Contracts:
+ *   - f3490000-cetus-slvsec.md: 4 KiB storage; +0x6D0/+0x6D4 lane 0/1 stop requests
+ *     clear +0x6E0 busy bits 8 and 10 (read 0 -> stop poll exits on read 1).
+ *   - p1-res-scu-peri.md (CetusSlvsecMphy): 4 KiB page covering ch 0 (+0x000) and
+ *     ch 1 (+0x100); +0x008 / +0x108 bit 25 = analog M-PHY ready (exits the 10001-read
+ *     poll in CetusSlvsecMphy::initialize 0x38E6CE on read 1).
+ *   - f42a0000-vph-unit.md & a7iv-research/cp-display-gpe-vfxmix.md: VPH IRQ core
+ *     +0xA0 (status RO), +0xA4 (clear W1C), +0xA8 (enable RW, init 0xF0) -> level
+ *     GIC INTID 0xA0 (SPI 128).
+ */
+#define A7M4_SLVSEC_BASE      0xF3490000ULL
+#define A7M4_SLVSEC_SIZE      0x1000U
+#define A7M4_SLVSEC_MPHY_BASE 0xF1248000ULL
+#define A7M4_SLVSEC_MPHY_SIZE 0x1000U
+#define A7M4_VPH_IRQ_BASE     0xF42A00A0ULL
+#define A7M4_VPH_IRQ_SIZE     0x0CU
+#define A7M4_VPH_IRQ_INTID    0xA0U
+
+typedef struct A7m4SlvsecState {
+    MemoryRegion mr;
+    uint32_t r[A7M4_SLVSEC_SIZE >> 2];
+} A7m4SlvsecState;
+
+static A7m4SlvsecState a7m4_slvsec;
+
+static uint64_t a7m4_slvsec_read(void *opaque, hwaddr off, unsigned size)
+{
+    A7m4SlvsecState *s = opaque;
+    hwaddr word = off & ~3ULL;
+    uint32_t v = (word < A7M4_SLVSEC_SIZE) ? s->r[word >> 2] : 0;
+
+    if (word == 0x6E0) {
+        /* Lane 0 (bit 8) and lane 1 (bit 10) busy bits stay clear after stop */
+        v &= ~(BIT(8) | BIT(10));
+    }
+    return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+}
+
+static void a7m4_slvsec_write(void *opaque, hwaddr off, uint64_t val,
+                              unsigned size)
+{
+    A7m4SlvsecState *s = opaque;
+    hwaddr word = off & ~3ULL;
+    uint32_t v;
+
+    if (word >= A7M4_SLVSEC_SIZE) {
+        return;
+    }
+    if (size == 4) {
+        v = (uint32_t)val;
+    } else {
+        uint32_t shift = (off & 3) * 8;
+        uint32_t mask = (uint32_t)MAKE_64BIT_MASK(0, size * 8) << shift;
+
+        v = (s->r[word >> 2] & ~mask) | (((uint32_t)val << shift) & mask);
+    }
+    s->r[word >> 2] = v;
+    if (word == 0x6D0 && (v & 1u)) {
+        s->r[0x6E0 >> 2] &= ~BIT(8);
+    } else if (word == 0x6D4 && (v & 1u)) {
+        s->r[0x6E0 >> 2] &= ~BIT(10);
+    }
+}
+
+static const MemoryRegionOps a7m4_slvsec_ops = {
+    .read = a7m4_slvsec_read,
+    .write = a7m4_slvsec_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+typedef struct A7m4SlvsecMphyState {
+    MemoryRegion mr;
+    uint32_t r[A7M4_SLVSEC_MPHY_SIZE >> 2];
+} A7m4SlvsecMphyState;
+
+static A7m4SlvsecMphyState a7m4_slvsec_mphy;
+
+static uint64_t a7m4_slvsec_mphy_read(void *opaque, hwaddr off, unsigned size)
+{
+    A7m4SlvsecMphyState *s = opaque;
+    hwaddr word = off & ~3ULL;
+    uint32_t v = (word < A7M4_SLVSEC_MPHY_SIZE) ? s->r[word >> 2] : 0;
+
+    /* Ch 0 (+0x008) and Ch 1 (+0x108) bit 25: analog M-PHY ready status */
+    if (word == 0x008 || word == 0x108) {
+        v |= BIT(25);
+    }
+    return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+}
+
+static void a7m4_slvsec_mphy_write(void *opaque, hwaddr off, uint64_t val,
+                                   unsigned size)
+{
+    A7m4SlvsecMphyState *s = opaque;
+    hwaddr word = off & ~3ULL;
+
+    if (word >= A7M4_SLVSEC_MPHY_SIZE) {
+        return;
+    }
+    if (size == 4) {
+        s->r[word >> 2] = (uint32_t)val;
+    } else {
+        uint32_t shift = (off & 3) * 8;
+        uint32_t mask = (uint32_t)MAKE_64BIT_MASK(0, size * 8) << shift;
+
+        s->r[word >> 2] = (s->r[word >> 2] & ~mask) |
+                          (((uint32_t)val << shift) & mask);
+    }
+}
+
+static const MemoryRegionOps a7m4_slvsec_mphy_ops = {
+    .read = a7m4_slvsec_mphy_read,
+    .write = a7m4_slvsec_mphy_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+typedef struct A7m4VphIrqState {
+    MemoryRegion mr;
+    qemu_irq irq;
+    uint32_t status;
+    uint32_t enable;
+} A7m4VphIrqState;
+
+static A7m4VphIrqState a7m4_vph_irq;
+
+static void a7m4_vph_irq_update(A7m4VphIrqState *s)
+{
+    qemu_set_irq(s->irq, (s->status & s->enable) != 0);
+}
+
+static void G_GNUC_UNUSED a7m4_vph_raise_status(uint32_t bits)
+{
+    a7m4_vph_irq.status |= bits;
+    a7m4_vph_irq_update(&a7m4_vph_irq);
+}
+
+static uint64_t a7m4_vph_irq_read(void *opaque, hwaddr off, unsigned size)
+{
+    A7m4VphIrqState *s = opaque;
+    uint32_t v = 0;
+
+    switch (off & ~3ULL) {
+    case 0x00:
+        v = s->status;
+        break;
+    case 0x04:
+        v = 0;
+        break;
+    case 0x08:
+        v = s->enable;
+        break;
+    default:
+        break;
+    }
+    return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+}
+
+static void a7m4_vph_irq_write(void *opaque, hwaddr off, uint64_t val,
+                               unsigned size)
+{
+    A7m4VphIrqState *s = opaque;
+    uint32_t v = (uint32_t)val;
+
+    switch (off & ~3ULL) {
+    case 0x04:
+        s->status &= ~v;
+        a7m4_vph_irq_update(s);
+        break;
+    case 0x08:
+        s->enable = v;
+        a7m4_vph_irq_update(s);
+        break;
+    default:
+        break;
+    }
+}
+
+static const MemoryRegionOps a7m4_vph_irq_ops = {
+    .read = a7m4_vph_irq_read,
+    .write = a7m4_vph_irq_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static void a7m4_cp_init_slvsec_vph(MemoryRegion *sysmem, DeviceState *gic)
+{
+    memset(&a7m4_slvsec, 0, sizeof(a7m4_slvsec));
+    memory_region_init_io(&a7m4_slvsec.mr, NULL, &a7m4_slvsec_ops, &a7m4_slvsec,
+                          "a7m4-slvsec", A7M4_SLVSEC_SIZE);
+    memory_region_add_subregion_overlap(sysmem, A7M4_SLVSEC_BASE,
+                                        &a7m4_slvsec.mr, 2);
+
+    memset(&a7m4_slvsec_mphy, 0, sizeof(a7m4_slvsec_mphy));
+    a7m4_slvsec_mphy.r[0x008 >> 2] = BIT(25);
+    a7m4_slvsec_mphy.r[0x108 >> 2] = BIT(25);
+    memory_region_init_io(&a7m4_slvsec_mphy.mr, NULL, &a7m4_slvsec_mphy_ops,
+                          &a7m4_slvsec_mphy, "a7m4-slvsec-mphy",
+                          A7M4_SLVSEC_MPHY_SIZE);
+    memory_region_add_subregion_overlap(sysmem, A7M4_SLVSEC_MPHY_BASE,
+                                        &a7m4_slvsec_mphy.mr, 2);
+
+    memset(&a7m4_vph_irq, 0, sizeof(a7m4_vph_irq));
+    a7m4_vph_irq.irq = qdev_get_gpio_in(gic, A7M4_VPH_IRQ_INTID - 32);
+    memory_region_init_io(&a7m4_vph_irq.mr, NULL, &a7m4_vph_irq_ops,
+                          &a7m4_vph_irq, "a7m4-vph-irq", A7M4_VPH_IRQ_SIZE);
+    memory_region_add_subregion_overlap(sysmem, A7M4_VPH_IRQ_BASE,
+                                        &a7m4_vph_irq.mr, 2);
+
+    error_printf("sony-a7m4-cp: CetusSlvsec 0x%" HWADDR_PRIx ", "
+                 "CetusSlvsecMphy 0x%" HWADDR_PRIx "/+0x100, "
+                 "VPH IRQ 0x%" HWADDR_PRIx " INTID 0x%x\n",
+                 A7M4_SLVSEC_BASE, A7M4_SLVSEC_MPHY_BASE,
+                 A7M4_VPH_IRQ_BASE, A7M4_VPH_IRQ_INTID);
+}
+
 static void a7m4_cp_init_peripherals(MemoryRegion *sysmem, DeviceState *gpio,
                                      DeviceState *gic)
 {
     a7m4_cp_keys_gpio = gpio;
     if (a7m4_cp_machine) {
         a7m4_cp_init_vfxmix(sysmem, gic);
+        a7m4_cp_init_slvsec_vph(sysmem, gic);
     }
     if (!a7m4_cp_keys) {
         return;
