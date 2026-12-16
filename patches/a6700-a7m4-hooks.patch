@@ -74,7 +74,7 @@
          return;
      }
      switch (word & 0xC) {
-@@ -5825,6 +5837,16 @@
+@@ -5825,6 +5837,18 @@
  static bool cp_peer_pull_try(CpDmac *s, unsigned q, uint64_t llp,
                               const char *plan_reason);
  
@@ -84,6 +84,8 @@
 +static bool a7m4_cp_link_apply_write(CpLinkChardev *l, unsigned n,
 +                                     const uint64_t *pa, const uint32_t *len,
 +                                     const uint8_t *data);
++static void a7m4_cp_link_serve_read(CpLinkChardev *l, uint32_t id,
++                                    uint64_t pa, uint32_t len);
 +static const char *a7m4_cp_keys_reset_high(void);
 +static void a7m4_cp_init_peripherals(MemoryRegion *sysmem, DeviceState *gpio,
 +                                     DeviceState *gic);
@@ -112,12 +114,13 @@
      if (!cp_link_dram.on) {
          cp_link_fail(l, "WRITE space CP_DRAM while cp-link-dram-write is off");
          return false;
-@@ -6587,6 +6616,9 @@
+@@ -6587,6 +6618,10 @@
      }
      pa = ldq_le_p(p + 8);
      len = ldl_le_p(p + 16);
 +    if (a7m4_cp_link_generic_enabled() && space == CP_LINK_SPACE_CP_DRAM) {
-+        space = CP_LINK_SPACE_CP_POOL;
++        a7m4_cp_link_serve_read(l, id, pa, len);
++        return;
 +    }
      if (space != CP_LINK_SPACE_CP_RING && space != CP_LINK_SPACE_CP_POOL) {
          cp_link_failf(l, "READ_REQ space %u is neither CP_RING nor CP_POOL",
@@ -283,7 +286,17 @@
          return;
      }
      a6700_scanout_snapshot(tap, idx, gpe, draw_count, op, kind, dst, w, h,
-@@ -15761,6 +15788,18 @@
+@@ -14147,7 +14175,8 @@
+  * offsets are logged once and ignored.
+  */
+ #define A6700_PCIEDMA_BASE       0xF7380000ULL  /* pcie_dmacs ch0 +0x1248 [O] */
+-#define A6700_PCIEDMA_SIZE       0x1000        /* one channel block, contract §8 [O] */
++/* Queue 7 slots sit at 0x1000 (bank A) and 0x1100 (bank B), matching CP 0x1200. */
++#define A6700_PCIEDMA_SIZE       0x1200
+ #define A6700_PCIEDMA_INTID      198            /* DT pcie_i <0 0xa6 4> [O] */
+ #define A6700_PCIEDMA_GIC_INPUT  (A6700_PCIEDMA_INTID - 32)
+ 
+@@ -15761,6 +15790,18 @@
   * the LOW/HIGH tail/flag word of one of the four AP ring pages, inside the
   * first MiB of AP DRAM); nothing is written when any part is refused.
   */
@@ -363,6 +376,23 @@
      if (!s->link_pull.used) {
          error_printf("a6700-pciedma: READ_RESP id %u with no pull "
                       "outstanding; ignored\n", id);
+@@ -17382,8 +17436,14 @@
+         a6700_pciedma_complete(s, bank, BIT(16 + q));
+         return;
+     }
+-    /* [O] contract §4: the completion handler owns and clears bit 3. */
+-    cmd = a6700_pciedma_word(s, base) & ~BIT(3);
++    /*
++     * [O] contract §4: the completion handler owns bit 3 on list ops (0x308),
++     * while plain copy is 0x008 itself; preserve CMD_COPY before clearing bit 3.
++     */
++    cmd = a6700_pciedma_word(s, base);
++    if (cmd != A6700_PCIEDMA_CMD_COPY) {
++        cmd &= ~BIT(3);
++    }
+     if (s->peer) {
+         ok = a6700_pciedma_peer_issue(s, bank, q, base, cmd);
+     } else if (s->link) {
 @@ -20392,6 +20446,11 @@
                   "Darwin link (E6700011)\n", (unsigned long long)A6700_SIO0_BASE,
                   a6700_darwin_link, A6700_SIO0_GIC_INPUT);

@@ -202,16 +202,22 @@ static const TypeInfo a7m4_nack_info = {
 
 /* ---- Generic DMAC cp-link copier (cp-link-generic=on, default off) ---- */
 #define A7M4_CP_GEN_LIST_MAX  16
+#define A7M4_CP_GEN_PULL_MAX  16
 #define A7M4_CP_GEN_WCHUNK    0xF00U
 #define A7M4_CP_GEN_RCHUNK    (CP_LINK_MAX_PAYLOAD - CP_LINK_READ_RESP_HDR)
 #define A7M4_CP_GEN_AP_OFF    0x400000000ULL
 
-static bool a7m4_cp_link_generic;
-static struct {
-    bool busy;
+typedef struct A7m4CpGenPull {
+    bool used;
     unsigned q;
     uint32_t id, len, off;
     uint64_t src, dst;
+} A7m4CpGenPull;
+
+static bool a7m4_cp_link_generic;
+static struct {
+    A7m4CpGenPull pulls[A7M4_CP_GEN_PULL_MAX];
+    uint32_t next_id;
     unsigned issues[2], writes, reads, aborts;
 } a7m4_cp_gen;
 
@@ -257,16 +263,16 @@ static bool a7m4_cp_gen_send_write(CpLinkChardev *l, uint64_t ap_pa,
                         CP_LINK_WRITE_HDR + CP_LINK_PART_SIZE + len);
 }
 
-static bool a7m4_cp_gen_read_req(CpLinkChardev *l)
+static bool a7m4_cp_gen_read_req(CpLinkChardev *l, A7m4CpGenPull *pull)
 {
     uint8_t body[CP_LINK_READ_REQ_SIZE];
 
-    a7m4_cp_gen.id++;
-    stl_le_p(body + 0, a7m4_cp_gen.id);
+    pull->id = ++a7m4_cp_gen.next_id;
+    stl_le_p(body + 0, pull->id);
     body[4] = CP_LINK_SPACE_AP_DRAM;
     body[5] = body[6] = body[7] = 0;
-    stq_le_p(body + 8, a7m4_cp_gen.src + a7m4_cp_gen.off);
-    stl_le_p(body + 16, MIN(a7m4_cp_gen.len - a7m4_cp_gen.off, A7M4_CP_GEN_RCHUNK));
+    stq_le_p(body + 8, pull->src + pull->off);
+    stl_le_p(body + 16, MIN(pull->len - pull->off, A7M4_CP_GEN_RCHUNK));
     stl_le_p(body + 20, 0);
     a7m4_cp_gen.reads++;
     return cp_link_send(l, CP_LINK_F_READ_REQ, body, sizeof(body));
@@ -315,20 +321,23 @@ static bool a7m4_cp_gen_issue(CpDmac *s, unsigned bank, uint32_t q, uint64_t llp
             continue;
         }
         if (bank == 1) {
-            if (i != n - 1 || a7m4_cp_gen.busy || !cp_dmac_local_ok(dst, len) ||
-                !l || !l->ready || l->failed) {
+            A7m4CpGenPull *pull;
+
+            if (i != n - 1 || q >= A7M4_CP_GEN_PULL_MAX || a7m4_cp_gen.pulls[q].used ||
+                !cp_dmac_local_ok(dst, len) || !l || !l->ready || l->failed) {
                 a7m4_cp_gen_finish(s, bank, q, false, "remote src: not the last entry, "
                                    "busy, bad dst or link down");
                 return false;
             }
-            a7m4_cp_gen.busy = true;
-            a7m4_cp_gen.q = q;
-            a7m4_cp_gen.src = A7M4_CP_GEN_AP_OFF + (src & 0xFFFFFFFFULL);
-            a7m4_cp_gen.dst = dst;
-            a7m4_cp_gen.len = len;
-            a7m4_cp_gen.off = 0;
-            if (!a7m4_cp_gen_read_req(l)) {
-                a7m4_cp_gen.busy = false;
+            pull = &a7m4_cp_gen.pulls[q];
+            pull->used = true;
+            pull->q = q;
+            pull->src = A7M4_CP_GEN_AP_OFF + (src & 0xFFFFFFFFULL);
+            pull->dst = dst;
+            pull->len = len;
+            pull->off = 0;
+            if (!a7m4_cp_gen_read_req(l, pull)) {
+                pull->used = false;
                 a7m4_cp_gen_finish(s, bank, q, false, "READ_REQ not sent");
                 return false;
             }
@@ -361,7 +370,9 @@ static bool a7m4_cp_gen_issue(CpDmac *s, unsigned bank, uint32_t q, uint64_t llp
 static void a7m4_cp_gen_resp(CpLinkChardev *l, const uint8_t *p, uint32_t plen)
 {
     CpDmac *s = l->dmac;
+    A7m4CpGenPull *pull = NULL;
     uint32_t id, status, len;
+    unsigned i, q;
 
     if (plen < CP_LINK_READ_RESP_HDR) {
         cp_link_fail(l, "READ_RESP is shorter than 8 bytes");
@@ -374,27 +385,62 @@ static void a7m4_cp_gen_resp(CpLinkChardev *l, const uint8_t *p, uint32_t plen)
         cp_link_fail(l, "READ_RESP length does not match its body");
         return;
     }
-    if (!a7m4_cp_gen.busy || id != a7m4_cp_gen.id) {
+    for (i = 0; i < A7M4_CP_GEN_PULL_MAX; i++) {
+        if (a7m4_cp_gen.pulls[i].used && a7m4_cp_gen.pulls[i].id == id) {
+            pull = &a7m4_cp_gen.pulls[i];
+            break;
+        }
+    }
+    if (!pull) {
         error_printf("a7m4-cp-dmac: READ_RESP id %u matches no pull; ignored\n", id);
         return;
     }
-    if (status != 0 || len != MIN(a7m4_cp_gen.len - a7m4_cp_gen.off, A7M4_CP_GEN_RCHUNK)) {
-        a7m4_cp_gen.busy = false;
-        a7m4_cp_gen_finish(s, 1, a7m4_cp_gen.q, false, "READ_RESP refused or short");
+    q = pull->q;
+    if (status != 0 || len != MIN(pull->len - pull->off, A7M4_CP_GEN_RCHUNK)) {
+        pull->used = false;
+        a7m4_cp_gen_finish(s, 1, q, false, "READ_RESP refused or short");
         return;
     }
-    address_space_rw(&address_space_memory, a7m4_cp_gen.dst + a7m4_cp_gen.off,
+    address_space_rw(&address_space_memory, pull->dst + pull->off,
                      MEMTXATTRS_UNSPECIFIED, (void *)(p + 8), len, true);
-    a7m4_cp_gen.off += len;
-    if (a7m4_cp_gen.off < a7m4_cp_gen.len) {
-        if (!a7m4_cp_gen_read_req(l)) {
-            a7m4_cp_gen.busy = false;
-            a7m4_cp_gen_finish(s, 1, a7m4_cp_gen.q, false, "next READ_REQ not sent");
+    pull->off += len;
+    if (pull->off < pull->len) {
+        if (!a7m4_cp_gen_read_req(l, pull)) {
+            pull->used = false;
+            a7m4_cp_gen_finish(s, 1, q, false, "next READ_REQ not sent");
         }
         return;
     }
-    a7m4_cp_gen.busy = false;
-    a7m4_cp_gen_finish(s, 1, a7m4_cp_gen.q, true, NULL);
+    smp_wmb();
+    pull->used = false;
+    a7m4_cp_gen_finish(s, 1, q, true, NULL);
+}
+
+static void a7m4_cp_link_serve_read(CpLinkChardev *l, uint32_t id,
+                                    uint64_t pa, uint32_t len)
+{
+    uint8_t body[CP_LINK_MAX_PAYLOAD];
+    uint8_t *data = body + CP_LINK_READ_RESP_HDR;
+
+    stl_le_p(body + 0, id);
+    if (len == 0 || len > CP_LINK_MAX_PAYLOAD - CP_LINK_READ_RESP_HDR ||
+        pa >= CP_LINK_DRAM_HIGH || len > CP_LINK_DRAM_HIGH - pa ||
+        address_space_read(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED,
+                           data, len) != MEMTX_OK) {
+        stw_le_p(body + 4, 1);
+        stw_le_p(body + 6, 0);
+        error_printf("a7m4-cp-link: READ_REQ id %u CP_DRAM PA 0x%" PRIx64
+                     " len 0x%x refused\n", id, pa, len);
+        cp_link_send(l, CP_LINK_F_READ_RESP, body, CP_LINK_READ_RESP_HDR);
+        return;
+    }
+    stw_le_p(body + 4, 0);
+    stw_le_p(body + 6, len);
+    l->reads_served++;
+    if (!cp_link_send(l, CP_LINK_F_READ_RESP, body,
+                      CP_LINK_READ_RESP_HDR + len)) {
+        error_printf("a7m4-cp-link: READ_RESP id %u could not be sent\n", id);
+    }
 }
 
 static bool a7m4_cp_link_apply_write(CpLinkChardev *l, unsigned n,
@@ -420,6 +466,7 @@ static bool a7m4_cp_link_apply_write(CpLinkChardev *l, unsigned n,
         }
         data += len[i];
     }
+    smp_wmb();
     cp_link_dram.frames++;
     if (cp_link_dram.frames <= 32 || cp_link_dram.frames % 256 == 0) {
         error_printf("a7m4-cp-link: generic WRITE #%u CP_DRAM PA 0x%" PRIx64

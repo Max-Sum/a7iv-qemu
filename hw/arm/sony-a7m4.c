@@ -59,9 +59,12 @@ static void a7m4_scu_read_hook(A6700Regs *s, hwaddr abs, uint32_t *v)
 /* ---- SCU DFS handshake (upm.ko 0xabf0) ---- */
 static void a7m4_scu_write_hook(A6700Regs *s, hwaddr word, uint32_t v, bool is_default)
 {
+    if (!a7m4_ap_machine || s->base != A6700_SCU_BASE) {
+        return;
+    }
     if (is_default) {
         /* a7m4: 0xF1388F5C is the upm.ko DFS request word (plain register). */
-        if (s->base == 0xF1388000ULL && word == 0xF5C) {
+        if (word == 0xF5C) {
             s->r[word >> 2] = v;
         }
         return;
@@ -70,15 +73,17 @@ static void a7m4_scu_write_hook(A6700Regs *s, hwaddr word, uint32_t v, bool is_d
      * a7m4 M4 [O]: SCU group 0xF1388F50 is the upm.ko DFS handshake (upm.ko 0xabf0):
      * DATA <- 0x101, poll 0xF1388F60 bit 8 clear, request word -> +0xF5C, CLR <- 1
      * (DATA 0x100), then UPM_DFS (SCHED_FIFO) loops until (DATA & 0x101) == 1.
-     * [A] The sequencer is not modelled: the CLR completes the switch at once
-     * (bit 0 set, bit 8 cleared). Without it UPM_DFS spins forever, its queue
-     * 0x809208FD fills and the pcie-if receive / AppFw senders block behind it.
-     * The request word +0xF5C is mode | wait << 8; +0xF60 is the clock status
-     * (k_upm_dfs_trial_get_ck_status, bit 8 busy). The upm.ko DFS poll timer
-     * (upm 0x21388) re-arms until the status equals the requested mode, so the
-     * completion also reports the new mode there; left 0 the timer storms utimer.
+     * Under default scu-decode=on, a6700_scu_aliased(word) is false for word >= 0x800,
+     * so +0xF54 (SET) and +0xF58 (CLR) must apply SET/CLR onto +0xF50 here as well.
      */
-    if (s->setclr && s->base == 0xF1388000ULL && word == 0xF58 && (v & 1)) {
+    if (s->setclr && !a6700_scu_aliased(word)) {
+        if (word == 0xF54) {
+            s->r[0xF50 >> 2] |= v;
+        } else if (word == 0xF58) {
+            s->r[0xF50 >> 2] &= ~v;
+        }
+    }
+    if (s->setclr && word == 0xF58 && (v & 1)) {
         s->r[0xF50 >> 2] = (s->r[0xF50 >> 2] & ~0x100u) | 1u;
         s->r[0xF60 >> 2] = s->r[0xF5C >> 2] & 0xFFu;
     }
@@ -88,7 +93,7 @@ static void a7m4_scu_write_hook(A6700Regs *s, hwaddr word, uint32_t v, bool is_d
 static void a7m4_scanout_console_blit(A6700Scanout *tap, unsigned idx)
 {
     /* a7m4 M3: keep the console live after the file limit (viewer only). */
-    if (tap->console && tap->con) {
+    if (a7m4_ap_machine && tap->console && tap->con) {
         g_autofree uint8_t *buf = g_try_malloc(tap->surf[idx].bytes);
 
         if (buf && a6700_scanout_read(tap, &tap->surf[idx], buf)) {
@@ -1391,6 +1396,8 @@ static void a7m4_ap_init_peripherals(SonyA6700MachineState *ms,
         a7m4_ap_gpio_dev = ms->gpio_dev;
         /* Default /PRSNT high (absent) until a CFexpress EP plugs into pcie-m0 */
         a7m4_cfx_update_prsnt(false);
+        /* DTB scu@F1388000 spans 0x2000; map upper 4 KiB without touching a6700-scu vmstate */
+        a6700_create_regs(sysmem, "a7m4-scu-hi", A6700_SCU_BASE + 0x1000, 0x1000, false);
     }
     if (a7m4_sd_slots) {
         if (ms->sd_slot) {
