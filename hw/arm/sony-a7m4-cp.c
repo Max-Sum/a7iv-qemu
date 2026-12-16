@@ -21,7 +21,6 @@ static bool a7m4_cp_keys;
 static DeviceState *a7m4_cp_keys_gpio;
 static CpRegs *a7m4_cp_tpu;
 static GICState *a7m4_cp_keys_gic;
-static int a7m4_cp_touch_int = -1;
 static qemu_irq a7m4_cp_touch_irq;
 static uint16_t a7m4_cp_adc_val[2][12];
 static bool a7m4_cp_adc_inited;
@@ -487,8 +486,13 @@ static const struct {
     const char *name;
     unsigned port, pin;
 } a7m4_cp_key_names[] = {
-    { "rec", 17, 9 }, { "c2", 17, 10 }, { "c3", 17, 11 }, { "fn", 17, 12 }, { "c4", 17, 18 },
-    { "sw7.18", 7, 18 }, { "sw7.19", 7, 19 }, { "sw7.20", 7, 20 }, { "sw11.20", 11, 20 },
+    { "af-on", 17, 6 }, { "ael", 17, 7 }, { "rec", 17, 9 }, { "c2", 17, 10 },
+    { "c3", 17, 11 }, { "fn", 17, 12 }, { "shutter1", 17, 13 }, { "shutter2", 17, 14 },
+    { "c4", 17, 18 },
+    { "sw7.18", 7, 18 }, { "lcd-hflip", 7, 18 },
+    { "sw7.19", 7, 19 }, { "lcd-vflip", 7, 19 },
+    { "sw7.20", 7, 20 }, { "lcd-side", 7, 20 },
+    { "sw11.20", 11, 20 }, { "lcd-closed", 11, 20 },
 };
 
 #define A7M4_CP_FRONT_RELEASED   0x601U
@@ -525,24 +529,6 @@ static void sony_a7m4_cp_set_jog(Object *obj, const char *value, Error **errp)
     error_printf("sony-a7m4-cp: jog ch %u %+d -> counter 0x%04x\n", ch, delta, *w & 0xFFFF);
 }
 
-static void sony_a7m4_cp_get_touch_int(Object *obj, Visitor *v, const char *name,
-                                       void *opaque, Error **errp)
-{
-    int32_t x = a7m4_cp_touch_int;
-
-    visit_type_int32(v, name, &x, errp);
-}
-
-static void sony_a7m4_cp_set_touch_int(Object *obj, Visitor *v, const char *name,
-                                       void *opaque, Error **errp)
-{
-    int32_t x;
-
-    if (visit_type_int32(v, name, &x, errp)) {
-        a7m4_cp_touch_int = x < 24 ? x : -1;
-    }
-}
-
 static char *sony_a7m4_cp_get_gic_enabled(Object *obj, Error **errp)
 {
     GString *g = g_string_new("");
@@ -574,12 +560,18 @@ static char *sony_a7m4_cp_get_gic_enabled(Object *obj, Error **errp)
 static void a7m4_cp_touch_standin(void)
 {
     static bool done;
+    uint16_t cur_x = 0, cur_y = 0;
     uint16_t sx = cpu_to_le16(639), sy = cpu_to_le16(479);
 
     if (done) {
         return;
     }
     done = true;
+    address_space_read(&address_space_memory, 0x1484D3E, MEMTXATTRS_UNSPECIFIED, &cur_x, 2);
+    address_space_read(&address_space_memory, 0x1484D46, MEMTXATTRS_UNSPECIFIED, &cur_y, 2);
+    if (le16_to_cpu(cur_x) != 0 && le16_to_cpu(cur_y) != 0) {
+        return;
+    }
     address_space_write(&address_space_memory, 0x1484D3E, MEMTXATTRS_UNSPECIFIED, &sx, 2);
     address_space_write(&address_space_memory, 0x1484D46, MEMTXATTRS_UNSPECIFIED, &sy, 2);
     error_printf("sony-a7m4-cp: touch LOOKAHEAD: VGA calibration 639/479 written\n");
@@ -1235,13 +1227,11 @@ static void a7m4_cp_init_peripherals(MemoryRegion *sysmem, DeviceState *gpio,
         sysbus_mmio_map_overlap(SYS_BUS_DEVICE(i2c), 0, 0xF1012000ULL, 2);
         sysbus_connect_irq(SYS_BUS_DEVICE(i2c), 0, qdev_get_gpio_in(gic, 0x1AD - 32));
         bus = I2C_BUS(qdev_get_child_bus(i2c, "i2c-bus"));
-        ts = i2c_slave_new(TYPE_A7M4_TOUCH, 0x38);
-        i2c_slave_realize_and_unref(ts, bus, &error_fatal);
         ts = i2c_slave_new(TYPE_A7M4_TOUCH, 0x20);
         i2c_slave_realize_and_unref(ts, bus, &error_fatal);
         a7m4_cp_touch = A7M4_TOUCH(ts);
         for (a = 0x08; a < 0x78; a++) {
-            if (a != 0x20 && a != 0x38) {
+            if (a != 0x20) {
                 i2c_slave_realize_and_unref(i2c_slave_new(TYPE_A7M4_I2C_NACK, a), bus,
                                             &error_fatal);
             }
@@ -1274,8 +1264,6 @@ static void sony_a7m4_cp_class_init(ObjectClass *oc, const void *data)
                                           "runtime (qom-set): '<unit> <port> <value>' sets a CP "
                                           "pbl_adc result (mode dial, still/movie/S&Q collar)");
     object_class_property_add_str(oc, "gic-enabled", sony_a7m4_cp_get_gic_enabled, NULL);
-    object_class_property_add(oc, "touch-int", "int32", sony_a7m4_cp_get_touch_int,
-                              sony_a7m4_cp_set_touch_int, NULL, NULL);
     object_class_property_add_str(oc, "touch", sony_a7m4_cp_get_touch,
                                   sony_a7m4_cp_set_touch);
     object_class_property_set_description(oc, "touch",

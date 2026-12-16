@@ -16,7 +16,7 @@ D="${NFLASHA1_DAT:-}"
 [ -z "$D" ] && [ -f "$HERE/inputs/camera/nflasha1/dat2" ] && D="$HERE/inputs/camera/nflasha1"
 if [ -z "$D" ]; then
   D="$W/.dat"; mkdir -p "$D"
-  printf '\021\000\003\201' > "$D/dat2"; printf '\000\000\000\000' > "$D/dat3"
+  printf '\201\000\003\001' > "$D/dat2"; printf '\000\000\000\000' > "$D/dat3"
 fi
 mcopy -o -i "$W/nflasha1.bin" "$D/dat2" "$D/dat3" ::/
 # vfat partitions absent from the update: n:size (bytes) from mount.conf
@@ -32,7 +32,7 @@ done
 # images/ region fonts...) and lens/ onto nflasha18.  Without them AppFw aborts in libObj
 # TextRM_loadFont (the Chinese UI font /tmp/images/MYingHeiC-GB18030-SJ_wIcon.ltt) and
 # InfraSshManager cannot start sshd (no /etc/passwd).  tools/mk_appli.py extracts the tree.
-A="$HERE/inputs/fw602/appli"
+A="${APPLI_DIR:-$HERE/inputs/fw602/appli}"
 [ -d "$A/tmp" ] || python3 -I "$HERE/tools/mk_appli.py"
 mcopy -s -o -i "$W/nflasha10.bin" "$A/tmp"/* ::/
 mcopy -s -o -i "$W/nflasha18.bin" "$A/lens"/* ::/

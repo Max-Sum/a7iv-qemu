@@ -31,12 +31,16 @@ AP_KEYS: dict[str, str] = {
     "MS_PUSH": "js-push",
 }
 
-# CP-side buttons (Backup map B GPIO rows with cp-keys=on, plus MENU/PLAY front-word stand-in)
+# CP-side buttons (Backup map B GPIO rows with cp-keys=on, plus MENU/PLAY via Front SIO5)
 CP_KEYS: dict[str, str] = {
+    "AF_ON": "af-on",
+    "AEL": "ael",
     "REC": "rec",
     "C2": "c2",
     "C3": "c3",
     "FN": "fn",
+    "SHUTTER1": "shutter1",
+    "SHUTTER2": "shutter2",
     "C4": "c4",
     "MENU": "menu",
     "PLAY": "play",
@@ -49,6 +53,12 @@ KEY_ALIASES: dict[str, str] = {
     "CUSTOM": "C1",
     "TRASH": "C4",
     "DELETE": "C4",
+    "AF-ON": "AF_ON",
+    "AFON": "AF_ON",
+    "S1": "SHUTTER1",
+    "S2": "SHUTTER2",
+    "SHUTTER_HALF": "SHUTTER1",
+    "SHUTTER_FULL": "SHUTTER2",
     "JS_UP": "MS_UP",
     "JS_DOWN": "MS_DOWN",
     "JS_LEFT": "MS_LEFT",
