@@ -1637,6 +1637,642 @@ static const TypeInfo a7m4_wdt_type = {
     .class_init = a7m4_wdt_class_init,
 };
 
+/*
+ * ---- General Elliptic SPAcc v5 engine (0xF7FC0000, SPI 0xBD / INTID 221) ----
+ * Matches linux-oss/elpspacc/export/elpspacchw.h and DTB spacc@F7FC0000:
+ *   - ID 0x00010850 (major 5 -> 4.15+ CTRL bit layout), CONFIG 0x16710080
+ *     (128 contexts, 128B cipher ctx @ +0x4000, 64B hash ctx @ +0x8000, DDT DMA)
+ *   - Supports AES-128/192/256 (ECB, CBC, CTR, XTS) and MD5/SHA-1/224/256/384/512
+ *     (RAW and HMAC), combined AEAD/ICV verify, scatter-gather DDT over a6700
+ *     32-bit DMA view, and real level GIC INTID 221 (SPI 0xBD).
+ */
+#define TYPE_A7M4_SPACC        "a7m4-spacc"
+OBJECT_DECLARE_SIMPLE_TYPE(A7m4SpaccState, A7M4_SPACC)
+
+#define A7M4_SPACC_BASE        0xF7FC0000ULL
+#define A7M4_SPACC_SIZE        0x40000ULL
+#define A7M4_SPACC_SPI         0xBD
+#define A7M4_SPACC_REGS        0x200U
+#define A7M4_SPACC_NCTX        128U
+#define A7M4_SPACC_CIPH_BASE   0x04000U
+#define A7M4_SPACC_CIPH_STRIDE 128U
+#define A7M4_SPACC_CIPH_SIZE   (A7M4_SPACC_NCTX * A7M4_SPACC_CIPH_STRIDE)
+#define A7M4_SPACC_HASH_BASE   0x08000U
+#define A7M4_SPACC_HASH_STRIDE 64U
+#define A7M4_SPACC_HASH_SIZE   (A7M4_SPACC_NCTX * A7M4_SPACC_HASH_STRIDE)
+#define A7M4_SPACC_STAT_CAP    256U
+#define A7M4_SPACC_DDT_MAX     64U
+#define A7M4_SPACC_MAX_LEN     (16U * 1024U * 1024U)
+
+#define A7M4_SPACC_IRQ_CMD0    BIT(0)
+#define A7M4_SPACC_IRQ_STAT    BIT(4)
+#define A7M4_SPACC_IRQ_STAT_WD BIT(12)
+#define A7M4_SPACC_IRQ_GLBL    BIT(31)
+
+#define A7M4_SPACC_OK          0U
+#define A7M4_SPACC_ICVFAIL     1U
+#define A7M4_SPACC_MEMERR      2U
+#define A7M4_SPACC_BLOCKERR    3U
+
+struct A7m4SpaccState {
+    SysBusDevice parent_obj;
+    MemoryRegion iomem;
+    AddressSpace dma_as;
+    qemu_irq irq;
+
+    uint32_t reg[A7M4_SPACC_REGS / 4];
+    uint32_t irq_stat;
+    uint32_t ciph_keysz[A7M4_SPACC_NCTX];
+    uint32_t hash_keysz[A7M4_SPACC_NCTX];
+    uint8_t ciph_ctx[A7M4_SPACC_CIPH_SIZE];
+    uint8_t hash_ctx[A7M4_SPACC_HASH_SIZE];
+    uint32_t stat_fifo[A7M4_SPACC_STAT_CAP];
+    uint32_t stat_head;
+    uint32_t stat_cnt;
+    uint32_t status;
+    uint64_t jobs;
+    uint64_t bytes;
+};
+
+static void a7m4_spacc_update_irq(A7m4SpaccState *s)
+{
+    uint32_t en = s->reg[0x00 >> 2];
+    bool level = (en & A7M4_SPACC_IRQ_GLBL) &&
+                 ((s->irq_stat & en & 0x7FFFFFFFu) != 0);
+
+    qemu_set_irq(s->irq, level);
+}
+
+static void a7m4_spacc_push_status(A7m4SpaccState *s, uint32_t ret_code,
+                                   uint32_t sw_id)
+{
+    uint32_t idx;
+    uint32_t stat_thresh = (s->reg[0x08 >> 2] >> 16) & 0x1FFu;
+
+    if (s->stat_cnt < A7M4_SPACC_STAT_CAP) {
+        idx = (s->stat_head + s->stat_cnt) % A7M4_SPACC_STAT_CAP;
+        s->stat_fifo[idx] = ((ret_code & 0x7u) << 24) | (sw_id & 0xFFu);
+        s->stat_cnt++;
+    }
+    if (stat_thresh == 0) {
+        stat_thresh = 1;
+    }
+    if (s->stat_cnt >= stat_thresh) {
+        s->irq_stat |= A7M4_SPACC_IRQ_STAT;
+    }
+    if (s->reg[0x00 >> 2] & A7M4_SPACC_IRQ_STAT_WD) {
+        s->irq_stat |= A7M4_SPACC_IRQ_STAT_WD;
+    }
+    if (s->reg[0x00 >> 2] & A7M4_SPACC_IRQ_CMD0) {
+        s->irq_stat |= A7M4_SPACC_IRQ_CMD0;
+    }
+    a7m4_spacc_update_irq(s);
+}
+
+static int a7m4_spacc_read_ddt(A7m4SpaccState *s, uint32_t ptr,
+                               uint32_t *addrs, uint32_t *lens,
+                               uint64_t *total_out)
+{
+    uint64_t sum = 0;
+    unsigned n;
+
+    if (!ptr) {
+        *total_out = 0;
+        return 0;
+    }
+    for (n = 0; n < A7M4_SPACC_DDT_MAX; n++) {
+        uint8_t e[8];
+        uint32_t a, l;
+
+        if (address_space_read(&s->dma_as, (hwaddr)ptr + 8ULL * n,
+                               MEMTXATTRS_UNSPECIFIED, e, sizeof(e)) != MEMTX_OK) {
+            return -1;
+        }
+        a = ldl_le_p(e);
+        l = ldl_le_p(e + 4);
+        if (l == 0) {
+            break;
+        }
+        if (l > A7M4_SPACC_MAX_LEN || sum + l > A7M4_SPACC_MAX_LEN) {
+            return -1;
+        }
+        addrs[n] = a;
+        lens[n] = l;
+        sum += l;
+    }
+    *total_out = sum;
+    return (int)n;
+}
+
+static bool a7m4_spacc_gather(A7m4SpaccState *s, const uint32_t *addrs,
+                              const uint32_t *lens, int n, uint8_t *buf,
+                              size_t cap)
+{
+    size_t off = 0;
+
+    for (int i = 0; i < n && off < cap; i++) {
+        size_t chunk = MIN((size_t)lens[i], cap - off);
+
+        if (address_space_read(&s->dma_as, addrs[i], MEMTXATTRS_UNSPECIFIED,
+                               buf + off, chunk) != MEMTX_OK) {
+            return false;
+        }
+        off += chunk;
+    }
+    return true;
+}
+
+static bool a7m4_spacc_scatter(A7m4SpaccState *s, const uint32_t *addrs,
+                               const uint32_t *lens, int n, const uint8_t *buf,
+                               size_t len)
+{
+    size_t off = 0;
+
+    for (int i = 0; i < n && off < len; i++) {
+        size_t chunk = MIN((size_t)lens[i], len - off);
+
+        if (address_space_write(&s->dma_as, addrs[i], MEMTXATTRS_UNSPECIFIED,
+                                buf + off, chunk) != MEMTX_OK) {
+            return false;
+        }
+        off += chunk;
+    }
+    return true;
+}
+
+static bool a7m4_spacc_map_hash(uint32_t halg, QCryptoHashAlgo *out)
+{
+    switch (halg) {
+    case 1: *out = QCRYPTO_HASH_ALGO_MD5; return true;
+    case 2: *out = QCRYPTO_HASH_ALGO_SHA1; return true;
+    case 3: *out = QCRYPTO_HASH_ALGO_SHA224; return true;
+    case 4: *out = QCRYPTO_HASH_ALGO_SHA256; return true;
+    case 5: *out = QCRYPTO_HASH_ALGO_SHA384; return true;
+    case 6: *out = QCRYPTO_HASH_ALGO_SHA512; return true;
+    default: return false;
+    }
+}
+
+static void a7m4_spacc_inc_ctr(uint8_t iv[16], size_t blocks)
+{
+    uint64_t lo = ldq_be_p(iv + 8);
+    uint64_t hi = ldq_be_p(iv);
+    uint64_t nlo = lo + blocks;
+
+    if (nlo < lo) {
+        hi++;
+    }
+    stq_be_p(iv, hi);
+    stq_be_p(iv + 8, nlo);
+}
+
+static void a7m4_spacc_exec_job(A7m4SpaccState *s)
+{
+    uint32_t ctrl = s->reg[0x4C >> 2];
+    uint32_t sw_id = s->reg[0x44 >> 2] & 0xFFu;
+    uint32_t ciph_alg = ctrl & 0x7u;
+    uint32_t hash_alg = (ctrl >> 3) & 0x1Fu;
+    uint32_t ciph_mode = (ctrl >> 8) & 0xFu;
+    uint32_t hash_mode = (ctrl >> 12) & 0x3u;
+    uint32_t ctx = (ctrl >> 16) & 0xFFu;
+    bool encrypt = !!(ctrl & BIT(24));
+    bool aad_copy = !!(ctrl & BIT(25));
+    bool icv_pt = !!(ctrl & BIT(26));
+    bool icv_append = !!(ctrl & BIT(28));
+
+    uint32_t src_off = s->reg[0x28 >> 2] & 0xFFFFu;
+    uint32_t dst_off = (s->reg[0x28 >> 2] >> 16) & 0xFFFFu;
+    uint32_t pre_aad = s->reg[0x2C >> 2];
+    uint32_t post_aad = s->reg[0x30 >> 2];
+    uint32_t proc_len = s->reg[0x34 >> 2];
+    uint32_t icv_len = s->reg[0x38 >> 2];
+    uint32_t icv_off = s->reg[0x3C >> 2];
+    uint32_t iv_off_reg = s->reg[0x40 >> 2];
+
+    uint32_t sa[A7M4_SPACC_DDT_MAX], sl[A7M4_SPACC_DDT_MAX];
+    uint32_t da[A7M4_SPACC_DDT_MAX], dl[A7M4_SPACC_DDT_MAX];
+    uint64_t src_total = 0, dst_total = 0;
+    int ns, nd;
+    g_autofree uint8_t *sbuf = NULL;
+    g_autofree uint8_t *dbuf = NULL;
+    uint32_t ret_code = A7M4_SPACC_OK;
+
+    if (ctx >= A7M4_SPACC_NCTX || proc_len > A7M4_SPACC_MAX_LEN) {
+        a7m4_spacc_push_status(s, A7M4_SPACC_BLOCKERR, sw_id);
+        return;
+    }
+    ns = a7m4_spacc_read_ddt(s, s->reg[0x20 >> 2], sa, sl, &src_total);
+    nd = a7m4_spacc_read_ddt(s, s->reg[0x24 >> 2], da, dl, &dst_total);
+    if (ns < 0 || nd < 0 || (uint64_t)src_off + proc_len > src_total) {
+        a7m4_spacc_push_status(s, A7M4_SPACC_MEMERR, sw_id);
+        return;
+    }
+
+    sbuf = g_malloc0(MAX(src_total, 1ULL));
+    dbuf = g_malloc0(MAX(dst_total, 1ULL));
+    if (src_total && !a7m4_spacc_gather(s, sa, sl, ns, sbuf, src_total)) {
+        a7m4_spacc_push_status(s, A7M4_SPACC_MEMERR, sw_id);
+        return;
+    }
+    if (dst_total && dst_off) {
+        /* Preserve prefix bytes before dst_off if caller placed a header there */
+        a7m4_spacc_gather(s, da, dl, nd, dbuf, MIN((size_t)dst_off, (size_t)dst_total));
+    }
+
+    uint8_t *in_p = sbuf + src_off;
+    uint32_t crypto_len = proc_len;
+    if (pre_aad + post_aad > proc_len) {
+        a7m4_spacc_push_status(s, A7M4_SPACC_BLOCKERR, sw_id);
+        return;
+    }
+    crypto_len = proc_len - pre_aad - post_aad;
+
+    /* Working buffer for cipher output */
+    g_autofree uint8_t *work = g_malloc0(MAX((size_t)proc_len, 1U));
+    if (proc_len) {
+        memcpy(work, in_p, proc_len);
+    }
+
+    /* 1. Cipher stage (AES-128/192/256: ECB, CBC, CTR, XTS) */
+    if (ciph_alg != 0) {
+        if (ciph_alg != 2) {
+            qemu_log_mask(LOG_UNIMP, "a7m4-spacc: unsupported ciph_alg %u (CTRL 0x%x)\n",
+                          ciph_alg, ctrl);
+            a7m4_spacc_push_status(s, A7M4_SPACC_BLOCKERR, sw_id);
+            return;
+        }
+        uint8_t *cpage = s->ciph_ctx + ctx * A7M4_SPACC_CIPH_STRIDE;
+        uint32_t ksz = s->ciph_keysz[ctx];
+        QCryptoCipherAlgo algo;
+        QCryptoCipherMode mode;
+        uint8_t keybuf[64];
+        size_t nkey = ksz;
+        uint8_t iv[16];
+        Error *err = NULL;
+        QCryptoCipher *cipher;
+
+        switch (ksz) {
+        case 16: algo = QCRYPTO_CIPHER_ALGO_AES_128; break;
+        case 24: algo = QCRYPTO_CIPHER_ALGO_AES_192; break;
+        case 32: algo = QCRYPTO_CIPHER_ALGO_AES_256; break;
+        default:
+            a7m4_spacc_push_status(s, A7M4_SPACC_BLOCKERR, sw_id);
+            return;
+        }
+        switch (ciph_mode) {
+        case 0: mode = QCRYPTO_CIPHER_MODE_ECB; break;
+        case 1: mode = QCRYPTO_CIPHER_MODE_CBC; break;
+        case 2: mode = QCRYPTO_CIPHER_MODE_CTR; break;
+        case 10:
+            mode = QCRYPTO_CIPHER_MODE_XTS;
+            if (ksz != 16 && ksz != 32) {
+                a7m4_spacc_push_status(s, A7M4_SPACC_BLOCKERR, sw_id);
+                return;
+            }
+            memcpy(keybuf, cpage, ksz);
+            memcpy(keybuf + ksz, cpage + 0x30, ksz);
+            nkey = ksz * 2;
+            break;
+        default:
+            qemu_log_mask(LOG_UNIMP, "a7m4-spacc: unsupported ciph_mode %u (CTRL 0x%x)\n",
+                          ciph_mode, ctrl);
+            a7m4_spacc_push_status(s, A7M4_SPACC_BLOCKERR, sw_id);
+            return;
+        }
+        if (ciph_mode != 10) {
+            memcpy(keybuf, cpage, ksz);
+        }
+        if ((iv_off_reg & BIT(31)) &&
+            (uint64_t)(iv_off_reg & 0x7FFFFFFFu) + 16 <= src_total) {
+            memcpy(iv, sbuf + (iv_off_reg & 0x7FFFFFFFu), 16);
+        } else {
+            memcpy(iv, cpage + 0x20, 16);
+        }
+
+        if (crypto_len > 0) {
+            uint8_t last_ct[16] = { 0 };
+
+            if (ciph_mode == 1 && !encrypt && crypto_len >= 16) {
+                memcpy(last_ct, work + pre_aad + crypto_len - 16, 16);
+            }
+            cipher = qcrypto_cipher_new(algo, mode, keybuf, nkey, &err);
+            memset(keybuf, 0, sizeof(keybuf));
+            if (!cipher) {
+                error_free(err);
+                a7m4_spacc_push_status(s, A7M4_SPACC_BLOCKERR, sw_id);
+                return;
+            }
+            int rc = 0;
+            if (mode != QCRYPTO_CIPHER_MODE_ECB) {
+                rc = qcrypto_cipher_setiv(cipher, iv, 16, &err);
+            }
+            if (rc == 0) {
+                rc = encrypt ? qcrypto_cipher_encrypt(cipher, work + pre_aad,
+                                                      work + pre_aad, crypto_len, &err)
+                             : qcrypto_cipher_decrypt(cipher, work + pre_aad,
+                                                      work + pre_aad, crypto_len, &err);
+            }
+            qcrypto_cipher_free(cipher);
+            if (rc < 0) {
+                error_free(err);
+                a7m4_spacc_push_status(s, A7M4_SPACC_BLOCKERR, sw_id);
+                return;
+            }
+            /* Update chained IV in cipher context for CBC and CTR */
+            if (ciph_mode == 1 && crypto_len >= 16) {
+                memcpy(cpage + 0x20,
+                       encrypt ? (work + pre_aad + crypto_len - 16) : last_ct, 16);
+            } else if (ciph_mode == 2) {
+                a7m4_spacc_inc_ctr(iv, (crypto_len + 15) / 16);
+                memcpy(cpage + 0x20, iv, 16);
+            }
+        } else {
+            memset(keybuf, 0, sizeof(keybuf));
+        }
+    }
+
+    /* Copy transformed payload to dst buffer */
+    size_t dst_written = 0;
+    if (ciph_alg != 0) {
+        size_t copy_off = aad_copy ? 0 : pre_aad;
+        size_t copy_len = aad_copy ? proc_len : crypto_len;
+
+        if ((uint64_t)dst_off + copy_len > dst_total) {
+            a7m4_spacc_push_status(s, A7M4_SPACC_MEMERR, sw_id);
+            return;
+        }
+        if (copy_len) {
+            memcpy(dbuf + dst_off, work + copy_off, copy_len);
+        }
+        dst_written = dst_off + copy_len;
+    }
+
+    /* 2. Hash / HMAC stage */
+    if (hash_alg != 0) {
+        QCryptoHashAlgo halgo;
+        g_autofree uint8_t *digest = NULL;
+        size_t dlen = 0;
+        Error *err = NULL;
+        const uint8_t *h_in = (ciph_alg != 0 && !icv_pt && encrypt) ? work : in_p;
+        int rc;
+
+        if (!a7m4_spacc_map_hash(hash_alg, &halgo)) {
+            qemu_log_mask(LOG_UNIMP, "a7m4-spacc: unsupported hash_alg %u (CTRL 0x%x)\n",
+                          hash_alg, ctrl);
+            a7m4_spacc_push_status(s, A7M4_SPACC_BLOCKERR, sw_id);
+            return;
+        }
+        if (hash_mode == 2) {
+            /* HM_HMAC */
+            uint8_t *hpage = s->hash_ctx + ctx * A7M4_SPACC_HASH_STRIDE;
+            size_t hksz = MIN((size_t)s->hash_keysz[ctx], (size_t)A7M4_SPACC_HASH_STRIDE);
+            QCryptoHmac *hmac = qcrypto_hmac_new(halgo, hpage, hksz, &err);
+
+            if (!hmac) {
+                error_free(err);
+                a7m4_spacc_push_status(s, A7M4_SPACC_BLOCKERR, sw_id);
+                return;
+            }
+            rc = qcrypto_hmac_bytes(hmac, (const char *)h_in, proc_len,
+                                    &digest, &dlen, &err);
+            qcrypto_hmac_free(hmac);
+        } else {
+            /* HM_RAW */
+            rc = qcrypto_hash_bytes(halgo, (const char *)h_in, proc_len,
+                                    &digest, &dlen, &err);
+        }
+        if (rc < 0) {
+            error_free(err);
+            a7m4_spacc_push_status(s, A7M4_SPACC_BLOCKERR, sw_id);
+            return;
+        }
+        size_t use_icv = (icv_len && icv_len < dlen) ? icv_len : dlen;
+
+        if (!encrypt && ciph_alg != 0 && icv_len > 0) {
+            /* Combined decrypt + ICV verification */
+            uint64_t exp_off = icv_append ? ((uint64_t)src_off + proc_len)
+                                          : (uint64_t)icv_off;
+            if (exp_off + use_icv <= src_total &&
+                memcmp(sbuf + exp_off, digest, use_icv) != 0) {
+                ret_code = A7M4_SPACC_ICVFAIL;
+            }
+        } else {
+            /* Write digest / ICV into destination */
+            uint64_t out_pos = (ciph_alg == 0) ? (uint64_t)dst_off
+                               : (icv_append ? (uint64_t)dst_written
+                                             : (uint64_t)icv_off);
+            if (out_pos + use_icv > dst_total) {
+                a7m4_spacc_push_status(s, A7M4_SPACC_MEMERR, sw_id);
+                return;
+            }
+            memcpy(dbuf + out_pos, digest, use_icv);
+            dst_written = MAX(dst_written, (size_t)(out_pos + use_icv));
+        }
+    }
+
+    if (dst_written && !a7m4_spacc_scatter(s, da, dl, nd, dbuf, dst_written)) {
+        a7m4_spacc_push_status(s, A7M4_SPACC_MEMERR, sw_id);
+        return;
+    }
+
+    s->jobs++;
+    s->bytes += proc_len;
+    if (s->jobs <= 8 || !(s->jobs & (s->jobs - 1))) {
+        error_printf("a7m4-spacc: job #%" PRIu64 " ctrl=0x%08x ctx=%u len=0x%x ret=%u\n",
+                     s->jobs, ctrl, ctx, proc_len, ret_code);
+    }
+    a7m4_spacc_push_status(s, ret_code, sw_id);
+}
+
+static uint64_t a7m4_spacc_read(void *opaque, hwaddr off, unsigned size)
+{
+    A7m4SpaccState *s = opaque;
+
+    if (off >= A7M4_SPACC_CIPH_BASE &&
+        off + size <= A7M4_SPACC_CIPH_BASE + A7M4_SPACC_CIPH_SIZE) {
+        return ldn_le_p(s->ciph_ctx + (off - A7M4_SPACC_CIPH_BASE), size);
+    }
+    if (off >= A7M4_SPACC_HASH_BASE &&
+        off + size <= A7M4_SPACC_HASH_BASE + A7M4_SPACC_HASH_SIZE) {
+        return ldn_le_p(s->hash_ctx + (off - A7M4_SPACC_HASH_BASE), size);
+    }
+    if (off >= A7M4_SPACC_REGS) {
+        return 0;
+    }
+    hwaddr word = off & ~3ULL;
+    uint32_t v;
+
+    switch (word) {
+    case 0x04:
+        v = s->irq_stat;
+        break;
+    case 0x0C:
+        v = (s->stat_cnt << 16) | (s->stat_cnt == 0 ? BIT(31) : 0u);
+        break;
+    case 0x54:
+        v = s->status;
+        break;
+    case 0x144:
+        v = BIT(31) | (s->reg[0x140 >> 2] & 0xFFu);
+        break;
+    case 0x180:
+        v = A6700_SPACC_ID;         /* 0x00010850 (major 5, aux, DDT) */
+        break;
+    case 0x184:
+        v = A6700_SPACC_CONFIG;     /* 0x16710080 (128 ctx, 128B ciph, 64B hash) */
+        break;
+    case 0x190:
+        v = 0x00100010u;            /* CONFIG2: cmd0 depth 16, stat depth 16 */
+        break;
+    default:
+        v = s->reg[word >> 2];
+        break;
+    }
+    return (v >> ((off & 3) * 8)) & MAKE_64BIT_MASK(0, size * 8);
+}
+
+static void a7m4_spacc_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    A7m4SpaccState *s = opaque;
+
+    if (off >= A7M4_SPACC_CIPH_BASE &&
+        off + size <= A7M4_SPACC_CIPH_BASE + A7M4_SPACC_CIPH_SIZE) {
+        stn_le_p(s->ciph_ctx + (off - A7M4_SPACC_CIPH_BASE), size, val);
+        return;
+    }
+    if (off >= A7M4_SPACC_HASH_BASE &&
+        off + size <= A7M4_SPACC_HASH_BASE + A7M4_SPACC_HASH_SIZE) {
+        stn_le_p(s->hash_ctx + (off - A7M4_SPACC_HASH_BASE), size, val);
+        return;
+    }
+    if (off >= A7M4_SPACC_REGS) {
+        return;
+    }
+    hwaddr word = off & ~3ULL;
+    uint32_t v = (uint32_t)val;
+
+    switch (word) {
+    case 0x00:
+        s->reg[0x00 >> 2] = v;
+        a7m4_spacc_update_irq(s);
+        return;
+    case 0x04:
+        s->irq_stat &= ~v;
+        a7m4_spacc_update_irq(s);
+        return;
+    case 0x20:
+    case 0x24:
+        v &= ~7u;                   /* 8-byte aligned DDT pointer */
+        break;
+    case 0x50:
+        if (s->stat_cnt > 0) {
+            s->status = s->stat_fifo[s->stat_head];
+            s->stat_head = (s->stat_head + 1) % A7M4_SPACC_STAT_CAP;
+            s->stat_cnt--;
+            if (s->stat_cnt == 0) {
+                s->irq_stat &= ~(A7M4_SPACC_IRQ_STAT | A7M4_SPACC_IRQ_STAT_WD);
+                a7m4_spacc_update_irq(s);
+            }
+        }
+        return;
+    case 0x100: {
+        uint32_t ctx = (v >> 8) & 0xFFu;
+        uint32_t sz = v & 0xFFu;
+
+        if (ctx < A7M4_SPACC_NCTX) {
+            if (v & BIT(31)) {
+                s->ciph_keysz[ctx] = sz;
+            } else {
+                s->hash_keysz[ctx] = sz;
+            }
+        }
+        break;
+    }
+    case 0x180:
+    case 0x184:
+    case 0x190:
+        return;                     /* read-only identity/config registers */
+    default:
+        break;
+    }
+    s->reg[word >> 2] = v;
+    if (word == 0x4C) {
+        a7m4_spacc_exec_job(s);
+    }
+}
+
+static const MemoryRegionOps a7m4_spacc_ops = {
+    .read = a7m4_spacc_read,
+    .write = a7m4_spacc_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 8 },
+};
+
+static const VMStateDescription vmstate_a7m4_spacc = {
+    .name = TYPE_A7M4_SPACC,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(reg, A7m4SpaccState, A7M4_SPACC_REGS / 4),
+        VMSTATE_UINT32(irq_stat, A7m4SpaccState),
+        VMSTATE_UINT32_ARRAY(ciph_keysz, A7m4SpaccState, A7M4_SPACC_NCTX),
+        VMSTATE_UINT32_ARRAY(hash_keysz, A7m4SpaccState, A7M4_SPACC_NCTX),
+        VMSTATE_UINT8_ARRAY(ciph_ctx, A7m4SpaccState, A7M4_SPACC_CIPH_SIZE),
+        VMSTATE_UINT8_ARRAY(hash_ctx, A7m4SpaccState, A7M4_SPACC_HASH_SIZE),
+        VMSTATE_UINT32_ARRAY(stat_fifo, A7m4SpaccState, A7M4_SPACC_STAT_CAP),
+        VMSTATE_UINT32(stat_head, A7m4SpaccState),
+        VMSTATE_UINT32(stat_cnt, A7m4SpaccState),
+        VMSTATE_UINT32(status, A7m4SpaccState),
+        VMSTATE_UINT64(jobs, A7m4SpaccState),
+        VMSTATE_UINT64(bytes, A7m4SpaccState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static void a7m4_spacc_reset(DeviceState *dev)
+{
+    A7m4SpaccState *s = A7M4_SPACC(dev);
+
+    memset(s->reg, 0, sizeof(s->reg));
+    s->irq_stat = 0;
+    memset(s->ciph_keysz, 0, sizeof(s->ciph_keysz));
+    memset(s->hash_keysz, 0, sizeof(s->hash_keysz));
+    memset(s->ciph_ctx, 0, sizeof(s->ciph_ctx));
+    memset(s->hash_ctx, 0, sizeof(s->hash_ctx));
+    memset(s->stat_fifo, 0, sizeof(s->stat_fifo));
+    s->stat_head = 0;
+    s->stat_cnt = 0;
+    s->status = 0;
+    qemu_set_irq(s->irq, 0);
+}
+
+static void a7m4_spacc_init(Object *obj)
+{
+    A7m4SpaccState *s = A7M4_SPACC(obj);
+
+    memory_region_init_io(&s->iomem, obj, &a7m4_spacc_ops, s, TYPE_A7M4_SPACC,
+                          A7M4_SPACC_SIZE);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+}
+
+static void a7m4_spacc_class_init(ObjectClass *oc, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+
+    dc->desc = "Sony CXD90057 Elliptic SPAcc v5 general crypto engine (0xF7FC0000)";
+    dc->vmsd = &vmstate_a7m4_spacc;
+    device_class_set_legacy_reset(dc, a7m4_spacc_reset);
+}
+
+static const TypeInfo a7m4_spacc_type = {
+    .name = TYPE_A7M4_SPACC,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(A7m4SpaccState),
+    .instance_init = a7m4_spacc_init,
+    .class_init = a7m4_spacc_class_init,
+};
+
 static void a7m4_ap_init_peripherals(SonyA6700MachineState *ms,
                                      MemoryRegion *sysmem,
                                      DeviceState *gic,
@@ -1663,6 +2299,21 @@ static void a7m4_ap_init_peripherals(SonyA6700MachineState *ms,
                                qdev_get_gpio_in(gic, A7M4_WDT_RST_SPI));
             error_printf("a7m4-wdt: DW-APB watchdog at 0x%" HWADDR_PRIx
                          " INTID 230/231\n", A7M4_WDT_BASE);
+        }
+        /* General SPAcc v5 crypto engine (0xF7FC0000, SPI 0xBD / INTID 221) */
+        if (!ms->spacc_engine) {
+            DeviceState *spacc = qdev_new(TYPE_A7M4_SPACC);
+            A7m4SpaccState *sp = A7M4_SPACC(spacc);
+
+            address_space_init(&sp->dma_as, ms->ap_rom_boot ? sysmem : dma,
+                               "a7m4-spacc-dma");
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(spacc), &error_fatal);
+            sysbus_mmio_map_overlap(SYS_BUS_DEVICE(spacc), 0, A7M4_SPACC_BASE, 1);
+            sysbus_connect_irq(SYS_BUS_DEVICE(spacc), 0,
+                               qdev_get_gpio_in(gic, A7M4_SPACC_SPI));
+            error_printf("a7m4-spacc: SPAcc v5 general engine at 0x%" HWADDR_PRIx
+                         " SPI 0x%x (INTID %u)\n",
+                         A7M4_SPACC_BASE, A7M4_SPACC_SPI, A7M4_SPACC_SPI + 32);
         }
         /*
          * DTB spi0..spi4 (arm,pl022, 0xF1017000..0xF101B000, SPI 193..197).
@@ -1826,6 +2477,7 @@ static void sony_a7m4_machine_register(void)
     type_register_static(&a7m4_i2c_probe_info);
     type_register_static(&a7m4_pcie_type);
     type_register_static(&a7m4_wdt_type);
+    type_register_static(&a7m4_spacc_type);
     type_register_static(&sony_a7m4_machine_type);
 }
 

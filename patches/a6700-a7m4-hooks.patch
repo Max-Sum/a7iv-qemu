@@ -176,10 +176,11 @@
 +#include "sony-a7m4-cp.c"
 --- a/hw/arm/sony-a6700.c
 +++ b/hw/arm/sony-a6700.c
-@@ -36,6 +36,11 @@
+@@ -36,6 +36,12 @@
  #include "hw/qdev-properties.h"
  #include "hw/qdev-properties-system.h"
  #include "hw/sysbus.h"
++#include "crypto/hmac.h"
 +#include "hw/i2c/i2c.h"
 +#include "hw/pci/pci.h"
 +#include "hw/pci/pci_bus.h"
@@ -198,24 +199,28 @@
      for (i = 0; i < 8; i++) {
          sysbus_connect_irq(sbd, i + 1, qdev_get_gpio_in(gic, spi0 + i));
      }
-@@ -457,6 +463,8 @@
+@@ -457,6 +464,10 @@
      bool armed_write;         /* CTRL +0x0 bit 0 set and bit 5 (write direction) set */
      uint64_t filled;          /* highest byte end written by any master since arming */
      uint32_t need;            /* LENGTH +0x24 of the current operation (diagnostic) */
-+    SDHCIState *waiter;       /* eMMC SDHCI woken immediately when wait_end is reached */
-+    uint64_t wait_end;        /* deferred descriptor end offset inside window */
++    bool armed_read;          /* CTRL +0x0 bit 0 set and bit 5 (write direction) clear */
++    uint64_t read_filled;     /* highest byte end written by SDHCI ADMA on read */
++    SDHCIState *waiter;       /* eMMC SDHCI woken/pumped on crypt FIFO progress */
++    uint64_t wait_end;        /* deferred write descriptor end offset inside window */
  } A6700CryptWindow;
  
  typedef struct A6700Regs {
-@@ -484,6 +491,7 @@
+@@ -484,6 +495,9 @@
  {
      s->armed_write = (ctrl & BIT(0)) && (ctrl & BIT(5));
      s->filled = 0;
++    s->armed_read = (ctrl & BIT(0)) && !(ctrl & BIT(5));
++    s->read_filled = 0;
 +    s->wait_end = 0;
  }
  
  static bool a6700_crypt_window_contains(void *opaque, uint64_t addr,
-@@ -515,7 +523,12 @@
+@@ -515,19 +529,33 @@
      if (len > s->size - off) {
          return false;
      }
@@ -229,7 +234,28 @@
  }
  
  /* E6700004 crypt-emmc-xts hooks (defined below a6700_create_crypt_window). */
-@@ -589,6 +602,10 @@
+ static bool a6700_xts_on;
+ static void a6700_xts_window_write(A6700CryptWindow *w, hwaddr off, unsigned size);
+ static void a6700_xts_window_read(hwaddr off, unsigned size);
+ 
+ static uint64_t a6700_crypt_window_read(void *opaque, hwaddr off, unsigned size)
+ {
+     A6700CryptWindow *s = opaque;
+     uint64_t v = 0;
+ 
++    if (s->armed_read && s->waiter && off + size <= s->size) {
++        while (s->read_filled < off + size) {
++            uint64_t prev = s->read_filled;
++
++            if (!sdhci_pump_read_dma(s->waiter) || s->read_filled == prev) {
++                break;
++            }
++        }
++    }
+     if (a6700_xts_on && off + size <= s->size) {
+         a6700_xts_window_read(off, size);
+     }
+@@ -589,6 +618,13 @@
      }
      if (s->armed_write && off + size > s->filled) {
          s->filled = off + size;
@@ -237,6 +263,9 @@
 +            s->wait_end = 0;
 +            sdhci_kick_dma_ready(s->waiter);
 +        }
++    }
++    if (s->armed_read && off + size > s->read_filled) {
++        s->read_filled = off + size;
      }
      if (a6700_xts_on) {
          a6700_xts_window_write(s, off, size);
