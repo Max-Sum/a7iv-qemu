@@ -1398,6 +1398,30 @@ static void a7m4_ap_init_peripherals(SonyA6700MachineState *ms,
         a7m4_cfx_update_prsnt(false);
         /* DTB scu@F1388000 spans 0x2000; map upper 4 KiB without touching a6700-scu vmstate */
         a6700_create_regs(sysmem, "a7m4-scu-hi", A6700_SCU_BASE + 0x1000, 0x1000, false);
+        /* AP pbl_tpu (0xF100B000, ch 4 = rear dial) is independent of I2C */
+        a7m4_ap_tpu = a6700_create_regs(sysmem, "a7m4-tpu", 0xF100B000ULL,
+                                        6 * 0x1000, false);
+        /*
+         * DTB spi0..spi4 (arm,pl022, 0xF1017000..0xF101B000, SPI 193..197).
+         * Keep spi0 owned by a6700-spi0 when spi0-link is configured.
+         */
+        for (unsigned n = 0; n < 5; n++) {
+            if (n == 0 && ms->spi0_link && *ms->spi0_link) {
+                continue;
+            }
+            DeviceState *spi = qdev_new("pl022");
+
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(spi), &error_fatal);
+            sysbus_mmio_map_overlap(SYS_BUS_DEVICE(spi), 0,
+                                    0xF1017000ULL + n * 0x1000, 1);
+            sysbus_connect_irq(SYS_BUS_DEVICE(spi), 0,
+                               qdev_get_gpio_in(gic, 193 + n));
+        }
+        error_printf("a7m4-spi: pl022 spi%u..spi4 at 0x%" HWADDR_PRIx "..0xF101B000 "
+                     "(SPI %u..197)\n",
+                     (ms->spi0_link && *ms->spi0_link) ? 1u : 0u,
+                     (ms->spi0_link && *ms->spi0_link) ? 0xF1018000ULL : 0xF1017000ULL,
+                     (ms->spi0_link && *ms->spi0_link) ? 194u : 193u);
     }
     if (a7m4_sd_slots) {
         if (ms->sd_slot) {
@@ -1463,8 +1487,6 @@ static void a7m4_ap_init_peripherals(SonyA6700MachineState *ms,
         }
         error_printf("a7m4-i2c: designware-i2c i2c0 0xF1012000 SPI 216, "
                      "i2c1 0xF1013000 SPI 217\n");
-        a7m4_ap_tpu = a6700_create_regs(sysmem, "a7m4-tpu", 0xF100B000ULL,
-                                        6 * 0x1000, false);
     }
 }
 

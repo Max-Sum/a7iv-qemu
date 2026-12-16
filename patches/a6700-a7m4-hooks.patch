@@ -10,12 +10,13 @@
  #include "target/arm/cpu.h"
  #include "target/arm/gtimer.h"
  #include "target/arm/cpregs.h"
-@@ -3376,6 +3378,8 @@
+@@ -3376,6 +3378,9 @@
                   "NAKs %u, final sum 0x%04x, last W 0x%04x\n", p->frames[0], p->frames[1], p->frames[2],
                   p->cmd_frames, p->frames[3], p->naks, p->sum & 0xFFFF, p->last_w);
  }
 +
 +static bool a7m4_cp_sio_peer_exchange(unsigned ch, uint8_t *w, unsigned len);
++static uint64_t a7m4_cp_sio_clk_hz(void);
  
  static void cp_siox_fire(void *opaque)
  {
@@ -29,7 +30,17 @@
              memset((uint8_t *)&b[0x100 >> 2], m->idle, len);
          }
          /* B+0 bit 25 and B+4 bit 31 are not touched: both read 0 as the firmware left them */
-@@ -4372,13 +4377,16 @@
+@@ -3480,7 +3486,8 @@
+         bool fallback = b[0x14 >> 2] == 0;
+ 
+         if (!fallback) {
+-            ns = muldiv64(8ULL * len * 2 * (div + 1), NANOSECONDS_PER_SECOND, CP_SIO_CLK_HZ);
++            ns = muldiv64(8ULL * len * 2 * (div + 1), NANOSECONDS_PER_SECOND,
++                          a7m4_cp_sio_clk_hz());
+         }
+         if (m->busy[ch]) {
+             error_printf("a6700-cp-sio: ch %u start while busy: previous block dropped\n", ch);
+@@ -4372,13 +4379,16 @@
      qemu_set_irq(m->irq[u], m->done[u] && (m->regs[u]->r[0x0C >> 2] & BIT(8)));
  }
  
@@ -405,7 +416,17 @@
  
  static void sony_a6700_init(MachineState *machine)
  {
-@@ -21755,6 +21814,7 @@
+@@ -20873,6 +20873,9 @@
+                               qdev_get_gpio_in(gic, ppibase + PPI_TIMER_NS_EL2));
+         qdev_connect_gpio_out(cpudev, GTIMER_SEC,
+                               qdev_get_gpio_in(gic, ppibase + PPI_TIMER_S_EL1));
++        /* DTB pmu (arm,armv8-pmuv3): per-core SPI 240..243 (INTID 272..275). */
++        qdev_connect_gpio_out_named(cpudev, "pmu-interrupt", 0,
++                                    qdev_get_gpio_in(gic, 240 + i));
+     }
+ 
+     /* Unmodelled SoC windows: low priority, read as zero, every access logged. */
+@@ -21755,6 +21817,7 @@
              sdhci->dma_ready = a6700_crypt_window_ready;
              sdhci->dma_window = a6700_crypt_window_contains;
              sdhci->dma_ready_opaque = crypt_window;

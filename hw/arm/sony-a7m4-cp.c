@@ -31,6 +31,12 @@ static bool a7m4_cp_adc_oneshot(void)
     return a7m4_cp_machine;
 }
 
+static uint64_t a7m4_cp_sio_clk_hz(void)
+{
+    /* A7 IV cpapp (0xAD8AB0) uses a 48 MHz SIO source clock (vs a6700 47 MHz). */
+    return a7m4_cp_machine ? 48000000ULL : CP_SIO_CLK_HZ;
+}
+
 static uint16_t a7m4_cp_adc_level_get(unsigned u, unsigned p)
 {
     if (!a7m4_cp_adc_inited) {
