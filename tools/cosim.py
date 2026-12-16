@@ -108,7 +108,8 @@ LOCK = os.environ.get("LOCKSTEP")          # quantum in ns: AP and CP advance in
 ap_qmp, cp_qmp = sock_dir / "ap-qmp.sock", sock_dir / "cp-qmp.sock"
 ap_env = dict(os.environ, SMP=os.environ.get("SMP", "4"),
               MACHINE_OPTS=",crypt-window-wait=on,pcie-link-gen3=on,pcie-rtsta-w1c=on,gpio-model=on,"
-                           "pcie-ep=on,pciedma=on,cp-link=chl,cp-link-generic=on,dw-i2c=on" + os.environ.get("AP_OPTS", "")
+                           "pcie-ep=on,pciedma=on,cp-link=chl,cp-link-generic=on,dw-i2c=on,"
+                           "dwc3-gadget=on,dwc3-hwparams=hypothesis-drd,usb-phy-cr=on,sdio-host=on" + os.environ.get("AP_OPTS", "")
                            + (f",timebase-quantum-ns={LOCK}" if LOCK else ""),
               QEMU_EXTRA=f"-chardev socket,id=chl,path={ap_sock},server=on,wait=off,telnet=off " + os.environ.get("AP_QEMU_EXTRA", "")
                          + (f" -qmp unix:{ap_qmp},server=on,wait=off" if LOCK else ""))

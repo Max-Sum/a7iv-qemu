@@ -2355,21 +2355,14 @@ static void a7m4_ap_init_peripherals(SonyA6700MachineState *ms,
 
     if (a7m4_sdio_host) {
         /*
-         * a7m4: Wi-Fi SDIO port ([MMC2][SDIO], udif mmc2 = 0xF10D8000, SPI 178).
-         * Provides SDHCI clock-control stability so libWlanResource does not trap;
-         * bus is empty (no BCM4339 model yet).
+         * a7m4: Broadcom BCM4339 SDIO Wi-Fi + SDHCI v3.0/v4 host at mmc2
+         * (0xF10D8000, SPI 178 / INTID 210), answering mmcioWrapper.ko and
+         * bcmdhd.ko (0x02D0:0x4339, ChipCommon 0x10044339, 768 KiB TCM,
+         * Fn2 SDPCM/BCDC) so libWlanResource loads cleanly without FLTA=1.
          */
-        DeviceState *sd3 = qdev_new("generic-sdhci");
-
-        object_property_set_link(OBJECT(sd3), "dma", OBJECT(dma), &error_fatal);
-        qdev_prop_set_uint8(sd3, "sd-spec-version", 3);
-        qdev_prop_set_uint64(sd3, "capareg", 0x156CC8B0);
-        qdev_prop_set_bit(sd3, "adma64-16byte", true);
-        qdev_prop_set_bit(sd3, "v4-blkcnt32", true);
-        sysbus_realize_and_unref(SYS_BUS_DEVICE(sd3), &error_fatal);
-        sysbus_mmio_map_overlap(SYS_BUS_DEVICE(sd3), 0, 0xF10D8000, 1);
-        sysbus_connect_irq(SYS_BUS_DEVICE(sd3), 0, qdev_get_gpio_in(gic, 178));
-        error_printf("a7m4-sdio: SDIO SDHCI 0xF10D8000 SPI 178, no card\n");
+        a7m4_bcm4339_sdio_create(sysmem, dma, 0xF10D8000ULL,
+                                 qdev_get_gpio_in(gic, 178), ms->gpio_dev);
+        error_printf("a7m4-sdio: BCM4339 SDIO Wi-Fi host 0xF10D8000 SPI 178\n");
     }
 
     if (a7m4_dw_i2c) {
@@ -2440,8 +2433,8 @@ static void sony_a7m4_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_bool(oc, "sdio-host", sony_a7m4_get_sdio_host,
                                    sony_a7m4_set_sdio_host);
     object_class_property_set_description(oc, "sdio-host",
-                                          "[stand-in] a7m4: SDIO (WiFi) SDHCI at 0xF10D8000, SPI 178 "
-                                          "with an empty bus (default: off)");
+                                          "[model] a7m4: Broadcom BCM4339 SDIO Wi-Fi + SDHCI "
+                                          "at 0xF10D8000, SPI 178 (default: off)");
     object_class_property_add_bool(oc, "sd-slots", sony_a7m4_get_sd_slots,
                                    sony_a7m4_set_sd_slots);
     object_class_property_set_description(oc, "sd-slots",

@@ -9,6 +9,8 @@ SRC="${QEMU_SRC:-$HERE/third_party/qemu-11.1.4}"
 sh "$HERE/upstream-a6700/install_machine.sh" "$SRC"
 cp "$HERE/hw/arm/sony-a7m4.c" "$SRC/hw/arm/sony-a7m4.c"
 cp "$HERE/hw/arm/sony-a7m4-cp.c" "$SRC/hw/arm/sony-a7m4-cp.c"
+cp "$HERE/hw/misc/a7m4-bcm4339.c" "$SRC/hw/misc/a7m4-bcm4339.c"
+cp "$HERE/hw/misc/a7m4-bcm4339.h" "$SRC/hw/misc/a7m4-bcm4339.h"
 python3 - "$SRC/hw/arm/meson.build" "$SRC/hw/arm/Kconfig" <<'PY'
 import sys
 
@@ -18,7 +20,12 @@ mb = sys.argv[1]
 t = open(mb).read()
 legacy = "specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('sony-a7m4.c'))\n"
 if legacy in t:
-    open(mb, "w").write(t.replace(legacy, ""))
+    t = t.replace(legacy, "")
+bcm = "specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('../misc/a7m4-bcm4339.c'))\n"
+anchor_mb = "specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true: files('sony-a6700.c'))\n"
+if bcm not in t and anchor_mb in t:
+    t = t.replace(anchor_mb, anchor_mb + bcm, 1)
+open(mb, "w").write(t)
 
 # Enable DesignWare I2C and PL022 SPI for A7 IV i2c0/i2c1, spi0..spi4, and CP touch.
 kc = sys.argv[2]

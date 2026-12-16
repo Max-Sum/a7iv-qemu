@@ -176,12 +176,13 @@
 +#include "sony-a7m4-cp.c"
 --- a/hw/arm/sony-a6700.c
 +++ b/hw/arm/sony-a6700.c
-@@ -36,6 +36,12 @@
+@@ -36,6 +36,13 @@
  #include "hw/qdev-properties.h"
  #include "hw/qdev-properties-system.h"
  #include "hw/sysbus.h"
 +#include "crypto/hmac.h"
 +#include "hw/i2c/i2c.h"
++#include "hw/misc/a7m4-bcm4339.h"
 +#include "hw/pci/pci.h"
 +#include "hw/pci/pci_bus.h"
 +#include "hw/pci/pci_host.h"

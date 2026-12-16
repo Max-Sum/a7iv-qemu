@@ -44,11 +44,11 @@ fi
 if [ -n "$SETTING_DIR" ]; then
   command -v mcopy >/dev/null || { echo "SETTING_DIR needs mtools (brew install mtools)" >&2; exit 2; }
   mcopy -s -i "$W/nflasha2.bin" "$SETTING_DIR"/* ::/
-  # Emulator-only: ulogio FLTA (ulogio_filter_get_abort) = ULOGIO_FLTA (default 1). With 0,
-  # libWlanResource loadWlanHostDrivers_bcm4339 hits brk #0x3e8 when insmod fails (no SDIO
-  # WiFi card is modeled); with 1 it returns -1 and the camera runs without WiFi.
-  if [ -f "$SETTING_DIR/ulogio.bin" ] && [ "${ULOGIO_FLTA:-1}" != 0 ]; then
-    python3 -I - "$SETTING_DIR/ulogio.bin" "$W/.ulogio.bin" "${ULOGIO_FLTA:-1}" <<'PY'
+  # Optional diagnostic override: ULOGIO_FLTA=1 suppresses ulogio_filter_get_abort
+  # globally. Default is 0 (preserve real camera ulogio.bin) now that BCM4339 SDIO
+  # is modeled at 0xF10D8000 (SPI 178).
+  if [ -f "$SETTING_DIR/ulogio.bin" ] && [ "${ULOGIO_FLTA:-0}" != 0 ]; then
+    python3 -I - "$SETTING_DIR/ulogio.bin" "$W/.ulogio.bin" "${ULOGIO_FLTA}" <<'PY'
 import struct, sys
 d = bytearray(open(sys.argv[1], "rb").read()); o = 0
 while o + 8 <= len(d):
@@ -62,7 +62,7 @@ else:
 open(sys.argv[2], "wb").write(d)
 PY
     mcopy -o -i "$W/nflasha2.bin" "$W/.ulogio.bin" ::/ulogio.bin
-    echo "mk_emmc: /setting/ulogio.bin FLTA=${ULOGIO_FLTA:-1} (emulator only)"
+    echo "mk_emmc: /setting/ulogio.bin FLTA=${ULOGIO_FLTA} (override)"
   fi
 fi
 python3 "$HERE/upstream-a6700/build_emmc_image.py" "$P/partinf.conf" "$W" "$HERE/inputs/emmc.img" 4096
