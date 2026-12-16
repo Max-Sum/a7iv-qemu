@@ -20,16 +20,49 @@ legacy = "specific_ss.add(when: ['CONFIG_SONY_A6700', 'TARGET_AARCH64'], if_true
 if legacy in t:
     open(mb, "w").write(t.replace(legacy, ""))
 
-# Enable DesignWare I2C for A7 IV i2c0/i2c1 and CP touch controller.
+# Enable DesignWare I2C and PL022 SPI for A7 IV i2c0/i2c1, spi0..spi4, and CP touch.
 kc = sys.argv[2]
 kt = open(kc).read()
 anchor = "    select SD\n"
-want = "    select SD\n    select DESIGNWARE_I2C\n"
-if "select DESIGNWARE_I2C" not in kt and anchor in kt:
-    open(kc, "w").write(kt.replace(anchor, want, 1))
+for sel in ("    select DESIGNWARE_I2C\n", "    select PL022\n"):
+    if sel not in kt and anchor in kt:
+        kt = kt.replace(anchor, anchor + sel, 1)
+open(kc, "w").write(kt)
 PY
+STAMP_DIR="$SRC/.a7m4-patches"
+mkdir -p "$STAMP_DIR"
 for p in "$HERE"/patches/*.patch; do
-  (cd "$SRC" && patch -p1 -N --dry-run -s < "$p" >/dev/null 2>&1 && patch -p1 -N -s < "$p") || true
+  name="$(basename "$p")"
+  case "$name" in
+    a6700-*|a7m4-*)
+      # Files patched here are freshly overwritten by install_machine.sh every run.
+      echo "Applying $name..."
+      (cd "$SRC" && patch -p1 -N -f -s < "$p") || {
+        echo "ERROR: failed to apply patch $p" >&2
+        exit 1
+      }
+      ;;
+    *)
+      # Core QEMU patches persist across runs; track applied content hash so
+      # stacked patches (e.g. sd-1 + sd-2) stay idempotent and failures abort.
+      stamp="$STAMP_DIR/$name.sha256"
+      want="$(shasum -a 256 "$p" | awk '{print $1}')"
+      if [ -f "$stamp" ]; then
+        have="$(cat "$stamp")"
+        if [ "$have" = "$want" ]; then
+          continue
+        fi
+        echo "ERROR: $name changed since it was applied to $SRC; re-extract QEMU tree" >&2
+        exit 1
+      fi
+      echo "Applying $name..."
+      (cd "$SRC" && patch -p1 -N -f -s < "$p") || {
+        echo "ERROR: failed to apply patch $p" >&2
+        exit 1
+      }
+      printf '%s\n' "$want" > "$stamp"
+      ;;
+  esac
 done
 mkdir -p "$SRC/build" && cd "$SRC/build"
 [ -f build.ninja ] || ../configure --target-list=aarch64-softmmu --disable-docs --disable-user \

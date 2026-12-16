@@ -649,7 +649,7 @@ typedef struct A7m4PcieParams {
 
 static const A7m4PcieParams a7m4_pcie_n_params = {
     "a7m4-pcie-n", "pcie-n", "0004:00", 0xF6400000ULL, 0x380000, 0xC0000000ULL, 0x20000,
-    0xF1100000ULL, 0xae, 1, false,
+    0xF1100000ULL, 0xae, 1, true,
 };
 
 static const A7m4PcieParams a7m4_pcie_m0_params = {
@@ -671,10 +671,12 @@ static const A7m4PcieParams a7m4_pcie_m0_params = {
 typedef struct A7m4PcieState {
     PCIHostState parent_obj;
     const A7m4PcieParams *p;
-    MemoryRegion dbi, cfg, io, msi_trap, phy_wrap, phy_ovrd;
+    MemoryRegion dbi, cfg, io, msi_trap, dma_mr, dma_alias, phy_wrap, phy_ovrd;
+    AddressSpace dma_as;
     uint8_t own[0x1000];
     uint32_t viewport;
-    uint32_t atu[8][7];        /* ctrl1 ctrl2 lbase ubase limit ltarget utarget */
+    uint32_t atu[8][7];        /* outbound: ctrl1 ctrl2 lbase ubase limit ltarget utarget */
+    uint32_t atu_in[8][7];     /* inbound (viewport bit 31 = 1) */
     qemu_irq irq;
     int level[4];
     uint32_t msi_status;
@@ -814,7 +816,8 @@ static uint64_t a7m4_pcie_dbi_read(void *opaque, hwaddr off, unsigned size)
         return s->viewport;
     }
     if (off >= 0x904 && off < 0x920 && size == 4) {
-        return s->atu[s->viewport & 7][(off - 0x904) / 4];
+        uint32_t (*tbl)[7] = (s->viewport & BIT(31)) ? s->atu_in : s->atu;
+        return tbl[s->viewport & 7][(off - 0x904) / 4];
     }
     if ((off >= 0x10 && off < 0x18) || (off >= 0x38 && off < 0x3c)) {
         return 0;
@@ -903,7 +906,8 @@ static void a7m4_pcie_dbi_write(void *opaque, hwaddr off, uint64_t val,
     } else if (off >= 0x104 && off < 0x108) {
         /* error status, write-1-to-clear: nothing is ever latched, so it stays 0 */
     } else if (off >= 0x904 && off < 0x920 && size == 4) {
-        s->atu[s->viewport & 7][(off - 0x904) / 4] = val;
+        uint32_t (*tbl)[7] = (s->viewport & BIT(31)) ? s->atu_in : s->atu;
+        tbl[s->viewport & 7][(off - 0x904) / 4] = val;
     } else if (s->p->msi && off == A7M4_PCIE_MSI_STATUS && size == 4) {
         qemu_log_mask(LOG_UNIMP, "%s: msi status write 0x%" PRIx64 "\n", s->p->name,
                       val);
@@ -1189,15 +1193,25 @@ static int a7m4_pcie_post_load(void *opaque, int version_id)
     return 0;
 }
 
+static AddressSpace *a7m4_pcie_iommu_as(PCIBus *bus, void *opaque, int devfn)
+{
+    return &A7M4_PCIE(opaque)->dma_as;
+}
+
+static const PCIIOMMUOps a7m4_pcie_iommu_ops = {
+    .get_address_space = a7m4_pcie_iommu_as,
+};
+
 static const VMStateDescription vmstate_a7m4_pcie = {
     .name = "a7m4-pcie",
-    .version_id = 2,
-    .minimum_version_id = 2,
+    .version_id = 3,
+    .minimum_version_id = 3,
     .post_load = a7m4_pcie_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8_ARRAY(own, A7m4PcieState, 0x1000),
         VMSTATE_UINT32(viewport, A7m4PcieState),
         VMSTATE_UINT32_2DARRAY(atu, A7m4PcieState, 8, 7),
+        VMSTATE_UINT32_2DARRAY(atu_in, A7m4PcieState, 8, 7),
         VMSTATE_INT32_ARRAY(level, A7m4PcieState, 4),
         VMSTATE_UINT32(msi_status, A7m4PcieState),
         VMSTATE_BOOL(msi_warned, A7m4PcieState),
@@ -1293,18 +1307,31 @@ static void a7m4_create_pcie(MemoryRegion *sysmem, DeviceState *gic,
                           ovrd, 4);
     memory_region_add_subregion_overlap(sysmem, p->phy_base + A7M4_PCIE_PHY_OVRD_OFF,
                                         &s->phy_ovrd, 1);
-    if (p->msi) {
-        g_autofree char *trap = g_strdup_printf("%s-msi-trap", p->name);
-
-        memory_region_init_io(&s->msi_trap, OBJECT(host), &a7m4_pcie_msi_trap_ops,
-                              s, trap, 4);
-        memory_region_set_enabled(&s->msi_trap, false);
-        memory_region_add_subregion_overlap(sysmem, 0, &s->msi_trap, 10);
-        msi_nonbroken = true;
-    }
     memory_region_init(&s->io, OBJECT(host), io, 0x10000);
     bus = pci_root_bus_new(host, p->bus, sysmem, &s->io, 0, TYPE_PCI_BUS);
     s->parent_obj.bus = bus;
+    if (p->msi) {
+        g_autofree char *trap = g_strdup_printf("%s-msi-trap", p->name);
+        g_autofree char *dma_name = g_strdup_printf("%s-dma", p->name);
+        g_autofree char *alias_name = g_strdup_printf("%s-dma-sysmem", p->name);
+
+        /*
+         * Route inbound PCIe DMA through a per-RC AddressSpace aliasing sysmem,
+         * and map msi_trap ONLY inside dma_mr so CPU reads/writes to the guest's
+         * coherent MSI target page still hit real DRAM.
+         */
+        memory_region_init(&s->dma_mr, OBJECT(host), dma_name, UINT64_MAX);
+        memory_region_init_alias(&s->dma_alias, OBJECT(host), alias_name,
+                                 sysmem, 0, UINT64_MAX);
+        memory_region_add_subregion_overlap(&s->dma_mr, 0, &s->dma_alias, 0);
+        memory_region_init_io(&s->msi_trap, OBJECT(host), &a7m4_pcie_msi_trap_ops,
+                              s, trap, 4);
+        memory_region_set_enabled(&s->msi_trap, false);
+        memory_region_add_subregion_overlap(&s->dma_mr, 0, &s->msi_trap, 10);
+        address_space_init(&s->dma_as, &s->dma_mr, dma_name);
+        pci_setup_iommu(bus, &a7m4_pcie_iommu_ops, s);
+        msi_nonbroken = true;
+    }
     pci_bus_irqs(bus, a7m4_pcie_set_irq, s, 4);
     pci_bus_map_irqs(bus, a7m4_pcie_map_irq);
     /* Realize host first so it has a canonical QOM path before setting the link. */

@@ -174,7 +174,17 @@
  #include "migration/vmstate.h"
  #include "migration/blocker.h"
  #include "migration/qemu-file-types.h"
-@@ -457,6 +462,8 @@
+@@ -233,7 +238,8 @@
+     object_property_set_link(OBJECT(dev), "memory", OBJECT(dma), &error_abort);
+     sysbus_realize_and_unref(sbd, &error_fatal);
+     sysbus_mmio_map(sbd, 0, base);
+-    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, spi0));
++    /* Sony irqs.h: PL330 abort IRQ is event base + 32 (INTID 144 / 177). */
++    sysbus_connect_irq(sbd, 0, qdev_get_gpio_in(gic, spi0 + 32));
+     for (i = 0; i < 8; i++) {
+         sysbus_connect_irq(sbd, i + 1, qdev_get_gpio_in(gic, spi0 + i));
+     }
+@@ -457,6 +463,8 @@
      bool armed_write;         /* CTRL +0x0 bit 0 set and bit 5 (write direction) set */
      uint64_t filled;          /* highest byte end written by any master since arming */
      uint32_t need;            /* LENGTH +0x24 of the current operation (diagnostic) */
