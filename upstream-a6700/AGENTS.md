@@ -6,7 +6,7 @@ a6700 evidence records, which live in `AlphaPrism-dev/prism-research`. Every `do
 `tests/` and `artifacts/` path below is relative to the prism-research checkout; clone both
 repositories side by side (`prism-research/` and `emulators/`) and run the tools from
 prism-research. Its root file `AGENTS.MD` (uppercase) applies too. Where a rule here conflicts with
-it, that file wins and this file needs fixing.
+it, that file wins and this file needs fixing. The same holds for the root `AGENTS.md` of this repository.
 
 Tests that need only this directory (patch scripts on synthetic QEMU files, source-contract checks,
 the panel) are in `emulators/qemu-a6700/tests/`: `python -m unittest discover -s emulators/qemu-a6700/tests`.
@@ -76,28 +76,24 @@ Labels in every claim: **[O]** observed, **[I]** inference, **[A]** assumption, 
 - Record the exact command, QEMU SHA-256, machine options and `summary.json` per run. Preserve
   failed runs; never overwrite a run directory.
 
+## Build and run the machine
+
+Canonical commands; full guide: [README.md](README.md) "Build and run". Run discipline: section 2.
+
+```sh
+sh emulators/qemu-a6700/build_qemu.sh /path/to/qemu-11.1.4 ~/qemu-a6700-build/<agent-id>  # private tree; run the result with the printed QBIN=
+bash emulators/qemu-a6700/build_plugin.sh /path/to/qemu-tree <name> <out dir>  # one TCG plugin, no QEMU rebuild
+sh emulators/qemu-a6700/run_first_boot.sh /path/to/qemu-build /path/to/kernel-dir 30 [emmc.img]
+```
+
+- `install_machine.sh <qemu tree>` installs and registers the machine (idempotent; build_qemu.sh calls it).
+- Deterministic builds: `patch_icount_det.py` (E9463); after a ladder build check the `boot-uart` icount (E9431, section 2).
+
 ## 3. Emulator contract rules (`sony-a6700.c`)
 
-- A new contract is an opt-in property, default off, until it is a pure hardware model (section 10). With
-  the flag off, the boot must still stop at the same head as before (the regression control, e.g. `r32-ctl`, E9338).
-- ACK-only and fail-closed. Match exact words: pid, length, dst, src, type, `w1`, `w2`. A
-  neighbouring or mixed word refuses. Refusal is a stop, not a guess.
-- Only a sender that is decoded as send-only (NULL reply, no wait) may be acked. Decode the
-  sender first and cite its address.
-- Never fabricate a reply for a reply-required row or a hardware-dependent status (E9339, E9341):
-  no zero reply until the handler's status is decided. Record the reply contract and stop.
-- Sequence rows: accept exactly the expected sequence word. Do not accept a range or
-  an increasing family (E9326).
-- Row handler order: match, then act. The action stays out of `need_msg`. Keep an ack bound and
-  a default-off property check.
-- The CP ring has 62 slots and wraps. Count heads across the wrap; a second-lap head is not the
-  first-lap head (E9320 head-index offset).
-- Write the expected next row (pid, length, w1, sender) into the record before the run, then
-  compare it with the receipt.
-- Time-base models (timer, sync, V-period): before the first run, read how the firmware computes the value
-  it writes (for a timer: `latch + k * interval`, a compare value, not a delay) and which period it expects
-  (the timing records in rung RAM, `a6700_ram --words`), and take both from there. A contract error in either
-  only shows in the firmware's reaction and costs whole runs (F-196, E9767: `cp-camv-sync` needed three runs).
+Moved to [hw/AGENTS.md](hw/AGENTS.md) under the same section number. It binds like this file for every
+contract or model change in `hw/`: opt-in properties, ACK-only rows, no fabricated replies, sequence
+rows, the CP ring, and time-base models.
 
 ## 4. Reverse-engineering workflow and 5. Evidence and map discipline
 
