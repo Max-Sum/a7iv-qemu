@@ -2,13 +2,14 @@
  * Sony ILCE-7M4 (A7 IV, CXD90057 / BIONZ XR) CP machine and board peripherals.
  *
  * Included at the end of hw/arm/sony-a6700-cp.c (via patches/a6700-a7m4-hooks.patch)
- * so that upstream-a6700/ stays verbatim upstream (AlphaPrism-dev/emulators c9ac65c)
+ * so that upstream-a6700/ stays verbatim upstream (AlphaPrism-dev/emulators main 397cf29)
  * while all A7 IV CP-side logic lives in this file:
  *   - sony-a7m4-cp machine subtype (parent sony-a6700-cp)
+ *   - CXD90057 live CP MMU windows (cp-live-windows, cp-memcfg4-device; emulators#9)
  *   - Generic DMAC cp-link copier (cp-link-generic) for A7 IV ring geometry
- *   - CP GPIO keys (cp-keys, Backup map B) + sub-micro CAkey front-word stand-in
+ *   - CP GPIO keys (cp-keys, Backup map B) + Front sub-MCU SIO5 peer
  *   - CP pbl_tpu front dial / control wheel (jog ch 4/5)
- *   - CP pbl_adc collar & mode dial (adc)
+ *   - CP pbl_adc collar & mode dial (adc, one-shot mode)
  *   - FocalTech-compatible I2C touch panel at 0x20 on i2c0 (INTID 0x134) + VGA stand-in
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -17,7 +18,69 @@
 /* ---- CP GPIO keys, TPU, ADC, and FocalTech I2C touch state ---- */
 #define A7M4_CP_KEYS_RESET_HIGH "7.18,7.20,11.20,17.6,17.7,17.9,17.10,17.11,17.12,17.13,17.14,17.18"
 static bool a7m4_cp_machine;
+static bool a7m4_cp_live_windows;
+static bool a7m4_cp_memcfg4_device;
 static bool a7m4_cp_keys;
+
+static bool a7m4_cp_memcfg4_device_enabled(void)
+{
+    return a7m4_cp_machine && a7m4_cp_memcfg4_device;
+}
+
+static void a7m4_cp_add_logonly_window(const char *name, hwaddr base, hwaddr size)
+{
+    DeviceState *dev = qdev_new(TYPE_UNIMPLEMENTED_DEVICE);
+
+    qdev_prop_set_string(dev, "name", name);
+    qdev_prop_set_uint64(dev, "size", size);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, base, -100);
+}
+
+static void a7m4_cp_init_windows(MemoryRegion *sysmem)
+{
+    if (!a7m4_cp_machine) {
+        return;
+    }
+    if (a7m4_cp_memcfg4_device) {
+        /* CP-03: 0xD4000000..0xDFFFFFFF is Device (XN) per live CP MMU, not RAM. */
+        a7m4_cp_add_logonly_window("cp.memcfg4-dev", 0xD4000000ULL, 0x0C000000ULL);
+    }
+    if (a7m4_cp_live_windows) {
+        /*
+         * CP-02: live CP MMU windows at 0xC0000000..0xC7FFFFFF (128 MiB WB RAM),
+         * 0xC8000000..0xCFFFFFFF (128 MiB Device), and 0xD0000000..0xD3FFFFFF
+         * (64 MiB RO Device fail-closed trap).
+         */
+        MemoryRegion *wb = g_new0(MemoryRegion, 1);
+
+        memory_region_init_ram(wb, NULL, "cp.win-c000-wb", 0x08000000ULL,
+                               &error_fatal);
+        memory_region_add_subregion(sysmem, 0xC0000000ULL, wb);
+        a7m4_cp_add_logonly_window("cp.win-c800-dev", 0xC8000000ULL, 0x08000000ULL);
+        a7m4_cp_add_logonly_window("cp.win-d000-ro", 0xD0000000ULL, 0x04000000ULL);
+    }
+}
+
+static bool sony_a7m4_cp_get_live_windows(Object *obj, Error **errp)
+{
+    return a7m4_cp_live_windows;
+}
+
+static void sony_a7m4_cp_set_live_windows(Object *obj, bool value, Error **errp)
+{
+    a7m4_cp_live_windows = value;
+}
+
+static bool sony_a7m4_cp_get_memcfg4_device(Object *obj, Error **errp)
+{
+    return a7m4_cp_memcfg4_device;
+}
+
+static void sony_a7m4_cp_set_memcfg4_device(Object *obj, bool value, Error **errp)
+{
+    a7m4_cp_memcfg4_device = value;
+}
 static DeviceState *a7m4_cp_keys_gpio;
 static CpRegs *a7m4_cp_tpu;
 static GICState *a7m4_cp_keys_gic;
@@ -1465,6 +1528,8 @@ static void a7m4_cp_init_peripherals(MemoryRegion *sysmem, DeviceState *gpio,
 static void sony_a7m4_cp_instance_init(Object *obj)
 {
     a7m4_cp_machine = true;
+    a7m4_cp_live_windows = true;
+    a7m4_cp_memcfg4_device = true;
 }
 
 static void sony_a7m4_cp_class_init(ObjectClass *oc, const void *data)
@@ -1472,6 +1537,18 @@ static void sony_a7m4_cp_class_init(ObjectClass *oc, const void *data)
     MachineClass *mc = MACHINE_CLASS(oc);
 
     mc->desc = "Sony ILCE-7M4 / A7 IV (CXD90057) CP machine (sony-a6700-cp subtype)";
+
+    object_class_property_add_bool(oc, "cp-live-windows", sony_a7m4_cp_get_live_windows,
+                                   sony_a7m4_cp_set_live_windows);
+    object_class_property_set_description(oc, "cp-live-windows",
+                                          "[model] CP-02: live CP MMU windows 0xC0000000..0xC7FFFFFF "
+                                          "(WB RAM), 0xC8000000..0xCFFFFFFF (Device), "
+                                          "0xD0000000..0xD3FFFFFF (RO Device trap; default: on)");
+    object_class_property_add_bool(oc, "cp-memcfg4-device", sony_a7m4_cp_get_memcfg4_device,
+                                   sony_a7m4_cp_set_memcfg4_device);
+    object_class_property_set_description(oc, "cp-memcfg4-device",
+                                          "[model] CP-03: map 0xD4000000..0xDFFFFFFF as Device "
+                                          "log-only instead of RAM per live CP MMU (default: on)");
 
     object_class_property_add_bool(oc, "cp-keys", sony_a7m4_cp_get_keys,
                                    sony_a7m4_cp_set_keys);

@@ -2,12 +2,12 @@
 
 Full-system QEMU 11.1.4 emulator for the **Sony ILCE-7M4 (A7 IV)** (`CXD90057` / BIONZ XR, 4× Cortex-A35 AP + 4× Cortex-A9 CP).
 
-The A7 IV shares the `CXD90057` SoC with the ILCE-6700, so this repository builds two A7 IV QEMU machines on top of [`AlphaPrism-dev/emulators`](https://github.com/AlphaPrism-dev/emulators) (vendored verbatim in `upstream-a6700/`, PR #3 commit `c8fc8df`, GPL-2.0-or-later):
-- **`sony-a7m4`** ([`hw/arm/sony-a7m4.c`](hw/arm/sony-a7m4.c)) — A7 IV AP machine (subtype of `sony-a6700`)
-- **`sony-a7m4-cp`** ([`hw/arm/sony-a7m4-cp.c`](hw/arm/sony-a7m4-cp.c)) — A7 IV CP machine (subtype of `sony-a6700-cp`)
+The A7 IV shares the `CXD90057` SoC with the ILCE-6700, so this repository builds two A7 IV QEMU machines on top of [`AlphaPrism-dev/emulators`](https://github.com/AlphaPrism-dev/emulators) (vendored verbatim in `upstream-a6700/`, `main` commit `397cf29`, GPL-2.0-or-later):
+- **`sony-a7m4`** ([`hw/arm/sony-a7m4.c`](hw/arm/sony-a7m4.c)) — A7 IV AP machine (subtype of `sony-a6700`, default 4 CPUs / 4 GiB RAM, with CXD90057 live hardware models aligned with `emulators#9`)
+- **`sony-a7m4-cp`** ([`hw/arm/sony-a7m4-cp.c`](hw/arm/sony-a7m4-cp.c)) — A7 IV CP machine (subtype of `sony-a6700-cp`, with live CP MMU windows `cp-live-windows` / `cp-memcfg4-device`)
 - **`sony-a6700-darwin`** (from `upstream-a6700/`) — Cortex-M3 Darwin sub-MCU machine (`darwin_core.bin`) over AP SIO ch0 (`darwin-link`)
 
-All A7 IV-specific peripherals, key maps, dials, touch controller, and generic PCIe DMA link code live in `hw/arm/sony-a7m4.c` and `hw/arm/sony-a7m4-cp.c`, wired to the untouched `upstream-a6700/` base via the minimal hook patch [`patches/a6700-a7m4-hooks.patch`](patches/a6700-a7m4-hooks.patch).
+All A7 IV-specific peripherals, key maps, dials, touch controller, BCM4339 SDIO Wi-Fi model, and generic PCIe DMA link code live in `hw/arm/sony-a7m4.c`, `hw/arm/sony-a7m4-cp.c`, and `hw/misc/a7m4-bcm4339.c`, wired to the untouched `upstream-a6700/` base via the minimal hook patch [`patches/a6700-a7m4-hooks.patch`](patches/a6700-a7m4-hooks.patch).
 
 > **Legal notice:** This repository contains **no Sony firmware, binaries, keys, or camera dumps**. You must supply your own legally obtained firmware files and camera data under `inputs/` (git-ignored).
 
@@ -26,7 +26,7 @@ Status legend: ✅ Working · ⚠️ Partial / Stand-in · ❌ Not yet implement
 | **Camera Sensor / ISP / Lens Input** | ❌ Not implemented | No virtual image sensor input, ISP pipeline, shutter capture, or E-mount lens protocol (planned for **M6**). |
 | **Physical Controls & Touch** | ✅ Working | AP keys (`OK`/arrows/joystick/`C1`), CP keys (`REC`/`C2`/`C3`/`Fn`/`C4` + `MENU`/`PLAY` over full-duplex SIO ch 5 Front sub-MCU peer), front/rear dials, control wheel, Still/Movie/S&Q collar, mode dial (partial), I2C touch panel (`0x20` / `INTID 0x134`), and browser control panel (`tools/osd_web.py`). |
 | **Storage (SD / CFexpress A) & Settings** | ✅ Working | Dual UHS-I / Class 10 / U3 / V30 SD slots (`sd-slots=on`: `mmc0` Slot 2 + `mmc1` Slot 1 with SDHCI Auto-CMD23 & live SCU CD), CFexpress Type A DesignWare PCIe RC + Synopsys PHY wrapper + MSI + Hotplug (`pcie-m0=on` + NVMe Gen3 x1 + `GPIO 17.20`), and CP Front sub-MCU SIO5 media events + live RTC (`cp-camv-sync=on,cp-sio-xfer=on,cp-sio-peer-bonobo=on`). |
-| **Connectivity (Wi-Fi / BT / USB Remote)** | ❌ Not implemented | Empty SDIO host stand-in (`sdio-host=on`) only; no BCM4339 Wi-Fi, Bluetooth, or USB remote/streaming. |
+| **Connectivity (Wi-Fi / BT / USB)** | ⚠️ Partial | Broadcom BCM4339 SDIO Wi-Fi + SDHCI host (`sdio-host=on`, `0xF10D8000`, `bcmdhd.ko` probes cleanly with `ULOGIO_FLTA=0`) and DWC3 USB gadget (`dwc3-gadget=on`) are modelled; Bluetooth and host-bridged Wi-Fi/USB remote transport are not yet wired. |
 | **Offline Firmware Updater (CFW)** | ❌ Not implemented | `nflasha1` updater kernel flow & FDAT flashing not yet run end-to-end (planned for **M7**). |
 
 ---
@@ -45,7 +45,7 @@ tar -xf third_party/qemu-11.1.4.tar.xz -C third_party
 ./build.sh
 ```
 
-`build.sh` installs the verbatim `upstream-a6700/` files into `third_party/qemu-11.1.4/`, copies `hw/arm/sony-a7m4.c` and `hw/arm/sony-a7m4-cp.c`, enables `CONFIG_DESIGNWARE_I2C`, applies `patches/*.patch`, and builds:
+`build.sh` installs the verbatim `upstream-a6700/` files into `third_party/qemu-11.1.4/`, copies `hw/arm/sony-a7m4.c`, `hw/arm/sony-a7m4-cp.c`, and `hw/misc/a7m4-bcm4339.{c,h}`, enables `CONFIG_DESIGNWARE_I2C` and `CONFIG_PL022`, applies `patches/*.patch`, and builds:
 
 ```text
 third_party/qemu-11.1.4/build/qemu-system-aarch64
@@ -176,18 +176,25 @@ SMP=4 MACHINE_OPTS=",crypt-window-wait=on,pcie-link-gen3=on" ./run.sh 120 runs/a
 .
 ├── build.sh                     # Installs machines, applies patches, builds qemu-system-aarch64
 ├── run.sh                       # Standalone AP launcher (sony-a7m4)
-├── hw/arm/
-│   ├── sony-a7m4.c              # Sony ILCE-7M4 AP machine & board peripherals
-│   └── sony-a7m4-cp.c           # Sony ILCE-7M4 CP machine, keys, dials, ADC & I2C touch
+├── hw/
+│   ├── arm/
+│   │   ├── sony-a7m4.c          # Sony ILCE-7M4 AP machine, CXD90057 live models & board peripherals
+│   │   └── sony-a7m4-cp.c       # Sony ILCE-7M4 CP machine, live MMU windows, keys, dials, ADC & I2C touch
+│   └── misc/
+│       ├── a7m4-bcm4339.c       # Broadcom BCM4339 SDIO Wi-Fi + SDHCI host (mmc2, 0xF10D8000)
+│       └── a7m4-bcm4339.h       # BCM4339 SDIO device interface
 ├── patches/
 │   ├── a6700-a7m4-hooks.patch        # Minimal hook points bridging upstream-a6700 to sony-a7m4*.c
+│   ├── a7m4-cpgpe-cmf.patch          # CP GPE CMF command ring support
+│   ├── a7m4-gpe-blit16-op01.patch    # AP GPE CME op 0x01 blend-mode dispatch
+│   ├── qemu-a7m4-dw-i2c-stuck-timeout.patch # DesignWare I2C stuck-bus recovery registers
 │   ├── qemu-a7m4-sdhci-acmd23.patch  # SDHCI v3/v4 Auto-CMD23, v4 32-bit blkcnt & event-driven crypt-wait
+│   ├── qemu-a7m4-sdhci-read-pump.patch # Read-side crypt FIFO ADMA pump helper for SDHCI
 │   ├── qemu-fx2-arm-cnt-no-bql.patch # Opt-in lock-free generic timer (x-cnt-no-bql) for MTTCG
 │   ├── qemu-fx2-nvme-msi.patch       # Plain 64-bit MSI mode (x-msi-only) for QEMU NVMe
 │   ├── qemu-fx2-pl330-mfifo.patch    # Per-channel PL330 MFIFO, O(1) tag_cnt, TRM DAR/CCR flush
 │   ├── qemu-fx2-sd-1-ssr-speed.patch # SD Status speed class / UHS grade / video class (C10/U3/V30)
 │   ├── qemu-fx2-sd-2-uhs-i.patch     # SD UHS-I (S18A, CMD11 1.8V switch, SDR50/SDR104, CMD23)
-│   ├── qemu-fx2-sdhci-adma-one-shot.patch # One-shot ADMA2 descriptor execution (avoid multi-vCPU race)
 │   ├── qemu-fx2-sdhci-vmstate.patch  # Migrate SDHCI HOSTCTL2 across savevm/loadvm
 │   ├── qemu-fx2-wfe-exclusive-yield.patch # Yield on WFE with exclusive monitor under RR TCG
 │   ├── qemu-icount-div.patch         # QEMU core icount fix
@@ -207,7 +214,7 @@ SMP=4 MACHINE_OPTS=",crypt-window-wait=on,pcie-link-gen3=on" ./run.sh 120 runs/a
 │   ├── hmp.py                   # Send commands to QEMU HMP monitor socket
 │   ├── imdiff.sh                # Compare guest im.elf threads against camera reference
 │   └── apcrash.py / cplog.py / sigs.py / slots.py  # Diagnostics & log inspection
-└── upstream-a6700/              # Verbatim AlphaPrism-dev/emulators sony-a6700 base (PR #3 c8fc8df)
+└── upstream-a6700/              # Verbatim AlphaPrism-dev/emulators sony-a6700 base (main 397cf29)
 ```
 
 ---
@@ -241,11 +248,11 @@ To keep reverse-engineering evidence transparent, temporary stand-ins in the C m
 - **No live view / camera input**: Only the AP OSD alpha plane is rendered; the background behind OSD elements is blank because CP live view and camera sensor input are not yet modelled (M6).
 - **Mode dial positions**: `adc 1 4 0x80` + `adc 1 5 0x3ff` (with collar on photo) selects Intelligent Auto; remaining mode-dial ADC bands are not yet mapped.
 - **Touch calibration stand-in**: VGA touch calibration multipliers (`0x1484D3E` / `0x1484D46`, from Backup `0x7B0018`/`19`) are injected on the first touch because that Backup block is not yet populated in the CP fixture.
-- **WLAN stand-in**: `sdio-host=on` exposes an empty SDHCI controller at `0xF10D8000` (SPI 178), and `mk_emmc.sh` sets `ulogio` `FLTA=1` (`ULOGIO_FLTA=0` to disable) so `loadWlanHostDrivers_bcm4339` returns `-1` cleanly instead of trapping.
+- **WLAN radio transport**: `sdio-host=on` models the Broadcom BCM4339 SDIO Wi-Fi controller (`0xF10D8000`, SPI 178) so `bcmdhd.ko` and `libWlanResource` probe cleanly with `ULOGIO_FLTA=0`, without an external virtual Wi-Fi peer/AP bridge yet.
 
 ---
 
 ## License & Credits
 
 - Machine C sources (`hw/arm/sony-a7m4.c`, `hw/arm/sony-a7m4-cp.c`, and `upstream-a6700/hw/arm/*.c`) are licensed under **GPL-2.0-or-later** (see [`LICENSE`](LICENSE)).
-- Based on the `sony-a6700` research machine from [`AlphaPrism-dev/emulators`](https://github.com/AlphaPrism-dev/emulators) (PR #3 commit `c8fc8df`: CP display/vout/VPH, Darwin sub-MCU, mask-ROM/SPAcc/SPI0), with SD UHS-I/SSR, CFexpress PCIe/NVMe MSI, PL330 MFIFO, and TCG patches ported from `qemu-fx2` ([`AlphaPrism-dev/emulators#8`](https://github.com/AlphaPrism-dev/emulators/pull/8)).
+- Based on the `sony-a6700` research machine from [`AlphaPrism-dev/emulators`](https://github.com/AlphaPrism-dev/emulators) (`main` commit `397cf29`, with CXD90057 live hardware models aligned with [`AlphaPrism-dev/emulators#9`](https://github.com/AlphaPrism-dev/emulators/pull/9)), and SD UHS-I/SSR, CFexpress PCIe/NVMe MSI, PL330 MFIFO, and TCG patches ported from `qemu-fx2` ([`AlphaPrism-dev/emulators#8`](https://github.com/AlphaPrism-dev/emulators/pull/8)).

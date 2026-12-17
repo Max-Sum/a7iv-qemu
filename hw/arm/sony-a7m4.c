@@ -2,16 +2,20 @@
  * Sony ILCE-7M4 (A7 IV, CXD90057 / BIONZ XR) AP machine and board peripherals.
  *
  * Included at the end of hw/arm/sony-a6700.c (via patches/a6700-a7m4-hooks.patch)
- * so that upstream-a6700/ stays verbatim upstream (AlphaPrism-dev/emulators c9ac65c)
+ * so that upstream-a6700/ stays verbatim upstream (AlphaPrism-dev/emulators main 397cf29)
  * while all A7 IV AP-side logic lives in this file:
- *   - sony-a7m4 machine subtype (4 GiB default RAM, parent sony-a6700)
+ *   - sony-a7m4 machine subtype (4 CPUs / 4 GiB default RAM, parent sony-a6700)
+ *   - CXD90057 live hardware models (aligned with upstream emulators#9):
+ *     scu-seed, scu-size-2k, gpio-absent-fault, pl330-abort-line, gic-live-targets,
+ *     pcie-iatu-unrolled, pcie-rc-caps-live, pcie-ep-caps-live, pcie-phy-size-256k
  *   - SCU 0xF1388F50/F5C/F60 upm.ko DFS handshake hook
  *   - Live scanout console blit after frame file limit
  *   - Generic PCIe DMA cp-link copier (cp-link-generic) for A7 IV ring geometry
- *   - SDIO Wi-Fi host stand-in (sdio-host, 0xF10D8000, SPI 178)
+ *   - Broadcom BCM4339 SDIO Wi-Fi + SDHCI host (sdio-host, 0xF10D8000, SPI 178)
  *   - Dual UHS-I / SSR SD slots (sd-slots: mmc0 0xF10D2000 SPI 180, mmc1 0xF10D4000 SPI 182)
  *   - DesignWare PCIe RC + MSI controller for CFexpress Type A (pcie-m0) and pcie-n
  *   - DesignWare I2C0/I2C1 (dw-i2c, 0xF1012000/0xF1013000, SPI 216/217) + I2C probe
+ *   - AP PL022 SPI0..4, DW-APB watchdog (0xF1052000), Elliptic SPAcc v5 (0xF7FC0000)
  *   - AP pbl_tpu rear dial counter (jog ch 4, 0xF100B000)
  *   - A7 IV Backup.bin map A joystick keys + runtime HMP `key` property
  *
@@ -23,6 +27,342 @@ static bool a7m4_ap_machine;
 static bool a7m4_sd_slots;
 static SDBus *a7m4_sd_bus[2];
 static DeviceState *a7m4_ap_gpio_dev;
+
+/* ---- CXD90057 live hardware models (aligned with upstream emulators#9) ---- */
+static bool a7m4_pl330_abort_line;
+static bool a7m4_gpio_absent_fault;
+static bool a7m4_scu_seed;
+static bool a7m4_scu_size_2k;
+static bool a7m4_gic_live_targets;
+static bool a7m4_pcie_iatu_unrolled;
+static bool a7m4_pcie_rc_caps_live;
+static bool a7m4_pcie_ep_caps_live;
+static bool a7m4_pcie_phy_size_256k;
+static A6700Regs *a7m4_pcie_iatu;
+
+/* AP-04: PL330 abort lines on dedicated SPI 0x70/0x91 (INTID 144/177 = spi0 + 32). */
+static unsigned a7m4_pl330_abort_spi(unsigned spi0)
+{
+    return (a7m4_ap_machine && a7m4_pl330_abort_line) ? (spi0 + 32) : spi0;
+}
+
+/*
+ * AP-03: CXD90057 has 15 GPIO ports (0-8, 10-13, 17, 18). Ports 9, 14, 15, 16
+ * bus-fault on live hardware; refuse access fail-closed when enabled.
+ */
+static bool a7m4_gpio_accepts(void *opaque, hwaddr off, unsigned size,
+                              bool is_write, MemTxAttrs attrs)
+{
+    static const uint8_t absent[] = { 9, 14, 15, 16 };
+    static bool logged[4];
+    unsigned p = off / A6700_GPIO_STRIDE;
+
+    if (!a7m4_ap_machine || !a7m4_gpio_absent_fault || p >= A6700_GPIO_NPORT) {
+        return true;
+    }
+    for (unsigned i = 0; i < ARRAY_SIZE(absent); i++) {
+        if (absent[i] == p) {
+            if (!logged[i]) {
+                logged[i] = true;
+                qemu_log_mask(LOG_UNIMP, "a6700-gpio%u: port absent on CXD90057, "
+                              "access refused as a bus error\n", p);
+            }
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * AP-05: Live CXD90057 GICD ITARGETSR routes enabled SPIs across all 4 CPUs
+ * (CPU1: 34-39, 41-57, 61-65, 67, 233; CPU2: 183, 234; CPU3: 198, 235; CPU0: rest).
+ */
+static uint8_t a7m4_gic_spi_target(unsigned intid)
+{
+    if (!a7m4_ap_machine || !a7m4_gic_live_targets) {
+        return 1;
+    }
+    if ((intid >= 34 && intid <= 39) || (intid >= 41 && intid <= 57) ||
+        (intid >= 61 && intid <= 65) || intid == 67 || intid == 233) {
+        return 2;
+    }
+    if (intid == 183 || intid == 234) {
+        return 4;
+    }
+    if (intid == 198 || intid == 235) {
+        return 8;
+    }
+    return 1;
+}
+
+/*
+ * AP-02: Seed the 91 live CXD90057 non-zero SCU clock/PLL words below +0x1000
+ * (BOOTMODE +0xF10 excluded, owned by ap-bootmode; SCU +0xF44 bits 24..27 remain
+ * dynamically driven by a7m4_scu_read_hook).
+ */
+static void a7m4_scu_init_hook(A6700Regs *scu)
+{
+    static const struct { uint16_t off; uint32_t val; } scu_seed[] = {
+        {0x0000, 0x00000FC7U}, {0x0010, 0x030FFFFFU}, {0x0020, 0x00000B0FU},
+        {0x0030, 0x306F010EU}, {0x0040, 0x013FFFFFU}, {0x0050, 0x000007C7U},
+        {0x0060, 0x0071EFFBU}, {0x0070, 0x01800001U}, {0x0080, 0x0000003EU},
+        {0x0100, 0x00176B00U}, {0x0104, 0x03006200U}, {0x0108, 0x01017F00U},
+        {0x010C, 0x0000000FU}, {0x0110, 0x00000007U}, {0x0114, 0x00000007U},
+        {0x0118, 0x00000025U}, {0x011C, 0x0000005FU}, {0x0120, 0x00002DE1U},
+        {0x0124, 0x00002DE1U}, {0x0128, 0x00002E65U}, {0x0200, 0x00000010U},
+        {0x0210, 0x1E000000U}, {0x0220, 0x00000111U}, {0x0240, 0x00000010U},
+        {0x0300, 0x01001FC0U}, {0x0310, 0x00077770U}, {0x0330, 0x0000003CU},
+        {0x0400, 0x00000401U}, {0x0410, 0x0007E000U}, {0x0430, 0x167AF030U},
+        {0x0440, 0x3FFFFFFFU}, {0x0450, 0x00000038U}, {0x04A0, 0x00000003U},
+        {0x04B0, 0x0000000FU}, {0x04E0, 0x00000001U}, {0x0500, 0x00000718U},
+        {0x0510, 0x167AF030U}, {0x0520, 0x3FFFFFFFU}, {0x05B0, 0x000007FEU},
+        {0x05F0, 0x000004B0U}, {0x0600, 0x00010000U}, {0x0780, 0x001FF3BEU},
+        {0x0790, 0x07FBEC1FU}, {0x07A0, 0x00000718U}, {0x07B0, 0x3B85FC00U},
+        {0x07C0, 0x1FB840F0U}, {0x07E0, 0x00000047U}, {0x07F0, 0x0000000FU},
+        {0x0800, 0x0000000FU}, {0x0840, 0x0000000FU}, {0x0850, 0x0000000FU},
+        {0x0860, 0x000003FCU}, {0x0870, 0x000002FFU}, {0x0880, 0x000002FFU},
+        {0x0890, 0x0000001FU}, {0x08A0, 0x0000001FU}, {0x08B0, 0x001DFAFBU},
+        {0x08C0, 0x07FFE080U}, {0x08D0, 0x0001E718U}, {0x08E0, 0x2381CC00U},
+        {0x08F0, 0x07690000U}, {0x0910, 0x00000044U}, {0x0920, 0x0000000FU},
+        {0x0930, 0x0000000FU}, {0x0970, 0x0000000FU}, {0x0980, 0x0000000FU},
+        {0x09A0, 0x000002FFU}, {0x09B0, 0x000002FFU}, {0x09C0, 0x0000001FU},
+        {0x09D0, 0x0000001FU}, {0x09E0, 0x004FFFFFU}, {0x09F0, 0x07FFE1FFU},
+        {0x0A00, 0x001FFF18U}, {0x0A10, 0x20000C00U}, {0x0A20, 0x3FFFFFFFU},
+        {0x0A40, 0x00000001U}, {0x0A50, 0x0000000FU}, {0x0A60, 0x0000000FU},
+        {0x0A70, 0x0000000FU}, {0x0A80, 0x00000003U}, {0x0A90, 0x00000003U},
+        {0x0AA0, 0x0000000FU}, {0x0AB0, 0x0000000FU}, {0x0B10, 0x00000720U},
+        {0x0F1C, 0x00000001U}, {0x0F40, 0x00000800U}, {0x0F44, 0x0C010000U},
+        {0x0F48, 0x00000005U}, {0x0F54, 0x00000101U}, {0x0F64, 0x00000001U},
+        {0x0F6C, 0x00000001U},
+    };
+
+    if (!a7m4_ap_machine || !a7m4_scu_seed) {
+        return;
+    }
+    for (size_t i = 0; i < G_N_ELEMENTS(scu_seed); i++) {
+        scu->r[scu_seed[i].off >> 2] = scu_seed[i].val;
+    }
+    error_printf("a7m4-scu: scu-seed: %u live CXD90057 words seeded (AP-02)\n",
+                 (unsigned)G_N_ELEMENTS(scu_seed));
+}
+
+/* AP-01: DBI +0x900..0xFFF reads 0xFFFFFFFF (except +0xB40/+0xB44) for unrolled iATU. */
+static bool a7m4_pcie_dbi_read_override(hwaddr abs, uint32_t *out)
+{
+    if (!a7m4_ap_machine || !a7m4_pcie_iatu_unrolled || !a7m4_pcie_iatu ||
+        abs < 0xF7000900ULL || abs >= 0xF7001000ULL) {
+        return false;
+    }
+    if (abs == 0xF7000B40ULL) {
+        *out = 0x1U;
+    } else if (abs == 0xF7000B44ULL) {
+        *out = 0xD2U;
+    } else {
+        *out = 0xFFFFFFFFU;
+    }
+    return true;
+}
+
+static bool a7m4_pcie_iatu_unrolled_enabled(void)
+{
+    return a7m4_ap_machine && a7m4_pcie_iatu_unrolled && a7m4_pcie_iatu != NULL;
+}
+
+static bool a7m4_pcie_ep_owns_unrolled(hwaddr off)
+{
+    A6700Regs *itu = a7m4_pcie_iatu;
+    uint32_t ctrl2 = a6700_regs_word(itu, 0x204);
+    uint32_t base_lo = a6700_regs_word(itu, 0x208);
+    uint32_t base_hi = a6700_regs_word(itu, 0x20C);
+    uint32_t tgt_lo = a6700_regs_word(itu, 0x214);
+    uint32_t tgt_hi = a6700_regs_word(itu, 0x218);
+    hwaddr uwhere;
+
+    if (!(ctrl2 & BIT(31)) || tgt_lo != 0x01000000U || tgt_hi != 0 || base_hi != 0) {
+        return false;
+    }
+    if (base_lo == (uint32_t)A6700_PCIE_I_CFG_BASE) {
+        uwhere = off;
+    } else if (base_lo == (uint32_t)(A6700_PCIE_I_CFG_BASE + A6700_PCIE_I_CFG_HALF)) {
+        if (off < A6700_PCIE_I_CFG_HALF) {
+            return false;
+        }
+        uwhere = off - A6700_PCIE_I_CFG_HALF;
+    } else {
+        return false;
+    }
+    return uwhere < 0x1000;
+}
+
+static bool a7m4_pcie_ep_caps_live_enabled(void)
+{
+    return a7m4_ap_machine && a7m4_pcie_ep_caps_live;
+}
+
+static uint16_t a7m4_pcie_ep_lnksta_live(A6700PcieEp *s)
+{
+    uint16_t cls = 1;
+
+    if (s->link_gen3 && s->dbi) {
+        uint16_t dbi_cls = (s->dbi->r[0x80 / 4] >> 16) & 0xF;
+
+        if (dbi_cls) {
+            cls = dbi_cls;
+        }
+    }
+    /* AP-08: live endpoint LnkSta is 0x1041 (x4, 2.5 GT/s) and tracks Gen3 CLS. */
+    return (s->phy && !s->phy->l0) ? 0x0800 : (0x1040 | cls);
+}
+
+static uint32_t a7m4_pcie_ep_cap_read_live(A6700PcieEp *s, hwaddr reg)
+{
+    switch (reg) {
+    case 0x40: return 0x5FC35001U;  /* PM cap: id 0x01, next 0x50 */
+    case 0x44: return 0x00000008U;  /* PM cap: PMC */
+    case 0x50: return 0x01807005U;  /* MSI cap: id 0x05, next 0x70 */
+    case 0x70: return 0x0002B010U;  /* PCIe cap: id 0x10, next 0xB0, v2, endpoint */
+    case 0x74: return 0x00C08FE1U;  /* device capabilities */
+    case 0x78: return ((uint32_t)s->dev_status << 16) | s->dev_ctl;
+    case 0x7C: return 0x00466C43U;  /* link cap: 8 GT/s x4 */
+    case 0x80: return ((uint32_t)a7m4_pcie_ep_lnksta_live(s) << 16) | s->lnk_ctl;
+    case 0x94: return 0x0008081FU;  /* device capabilities 2 */
+    case 0x98: return s->dev_ctl2;
+    case 0x9C: return 0x0000000EU;  /* link capabilities 2 */
+    case 0xA0: return s->lnk_ctl2;
+    case 0xB0: return 0x00200011U;  /* MSI-X cap: id 0x11, next 0x00 */
+    case 0xB8: return 0x00001800U;  /* MSI-X PBA region */
+    case 0x100: return 0x14820001U; /* AER ext cap, next 0x148 */
+    case 0x108: return 0x00400000U; /* AER uncorrectable mask */
+    case 0x10C: return 0x00462030U; /* AER uncorrectable severity */
+    case 0x114: return 0x0000E000U; /* AER correctable mask */
+    case 0x118: return 0x000000A0U; /* AER correctable severity */
+    case 0x148: return 0x17810002U; /* VC ext cap, next 0x178 */
+    case 0x14C: return 0x00000001U; /* VC arbitration burst */
+    case 0x15C: return 0x800000FFU; /* VC resource */
+    case 0x178: return 0x18810003U; /* DSN ext cap, next 0x188 */
+    case 0x188: return 0x19810004U; /* ext cap 0x004, next 0x198 */
+    case 0x190: return 0x00038000U;
+    case 0x194: return 0x00000001U;
+    case 0x198: return 0x1B810019U; /* ext cap 0x019, next 0x1B8 */
+    case 0x1A4: return 0x7F007F00U;
+    case 0x1A8: return 0x7F007F00U;
+    case 0x1B8: return 0x1C010018U; /* ext cap 0x018, next 0x1C0 */
+    case 0x1C0: return 0x1D01001EU; /* L1SS ext cap 0x01E, next 0x1D0 */
+    case 0x1C4: return 0x00280A1FU;
+    case 0x1C8: return 0x4019000FU;
+    case 0x1CC: return 0x00000028U;
+    case 0x1D0: return 0x0001000BU; /* VSEC ext cap 0x00B, next 0x000 */
+    case 0x1D4: return 0x10040002U; /* VSEC vendor header */
+    case 0x1E0: return 0x00000100U;
+    case 0x1E4: return 0x000003E8U;
+    default: return 0;
+    }
+}
+
+static uint32_t a7m4_pcie_ep_cfg_read_live(A6700PcieEp *s, hwaddr reg)
+{
+    if (reg < 0x40) {
+        switch (reg & ~3ULL) {
+        case 0x08: return 0x10000000U;
+        case 0x18: return 0x00000004U;
+        case 0x3C: return 0x000000FFU;
+        default: return a6700_pcie_ep_cfg[reg >> 2];
+        }
+    }
+    return a7m4_pcie_ep_cap_read_live(s, reg & ~3ULL);
+}
+
+static void a7m4_pcie_ep_cfg_write_live(A6700PcieEp *s, hwaddr off,
+                                        uint64_t val, unsigned size)
+{
+    hwaddr r = (off & 0xFFF) & ~3ULL;
+    uint32_t old = a7m4_pcie_ep_cap_read_live(s, r);
+    unsigned shift = (off & 3) * 8;
+    uint32_t mask = MAKE_64BIT_MASK(0, size * 8) << shift;
+    uint32_t nv = (old & ~mask) | (((uint32_t)val << shift) & mask);
+
+    if (r == 0x78) {
+        s->dev_ctl = nv & 0xFFFF;
+        s->dev_status &= ~((nv >> 16) & 0xF);
+    } else if (r == 0x80) {
+        s->lnk_ctl = (nv & 0x0FFF) & ~BIT(5);
+        if (!s->lnk_ctl_logged) {
+            s->lnk_ctl_logged = true;
+            error_printf("a6700-pcie-ep: LNKCTL <- 0x%04x (ASPM L0s %u, L1 %u)\n",
+                         s->lnk_ctl, s->lnk_ctl & BIT(0) ? 1 : 0,
+                         s->lnk_ctl & BIT(1) ? 1 : 0);
+        }
+    } else if (r == 0x98) {
+        s->dev_ctl2 = nv & 0xFFFF;
+    } else if (r == 0xA0) {
+        s->lnk_ctl2 = nv & 0xFFFF;
+    } else {
+        s->unimpl_writes++;
+        if (s->unimpl_writes == 1 || s->unimpl_writes % 1000 == 0) {
+            error_printf("a6700-pcie-ep: undecoded config write +0x%x <- "
+                         "0x%x (count %u); ignored\n",
+                         (unsigned)r, nv, s->unimpl_writes);
+        }
+    }
+}
+
+static hwaddr a7m4_pcie_phy_size(void)
+{
+    return (a7m4_ap_machine && a7m4_pcie_phy_size_256k) ? 0x40000ULL : A6700_PCIE_I_PHY_SIZE;
+}
+
+static void a7m4_pcie_ep_init_hook(MemoryRegion *sysmem, A6700Regs *dbi)
+{
+    if (!a7m4_ap_machine) {
+        return;
+    }
+    if (a7m4_pcie_rc_caps_live) {
+        /* AP-07: live CXD90057 RC capability chain (PM 0x40 -> MSI 0x50 -> PCIe 0x70 -> MSI-X 0xB0). */
+        dbi->r[0x34 / 4] = 0x40U;
+        dbi->r[0x40 / 4] = 0x5FC35001U;
+        dbi->r[0x44 / 4] = 0x00000008U;
+        dbi->r[0x50 / 4] = 0x01807005U;
+        dbi->r[0x70 / 4] = 0x0142B010U;
+        dbi->r[0x74 / 4] = 0x00008021U;
+        dbi->r[0x7C / 4] = 0x007A6C43U;
+        dbi->r[0x80 / 4] = 0xF0410000U;
+        dbi->r[0xB0 / 4] = 0x00200011U;
+        dbi->r[0xB8 / 4] = 0x00001800U;
+        dbi->r[0x100 / 4] = 0x14820001U;
+        dbi->r[0x148 / 4] = 0x17810002U;
+        dbi->r[0x178 / 4] = 0x18810003U;
+        dbi->r[0x188 / 4] = 0x19810004U;
+        dbi->r[0x198 / 4] = 0x1C010019U;
+        dbi->r[0x1C0 / 4] = 0x1D01001EU;
+        dbi->r[0x1D0 / 4] = 0x0001000BU;
+        dbi->r[0x1D4 / 4] = 0x10040002U;
+    }
+    dbi->r[0xB40 / 4] = 0x1U;
+    dbi->r[0xB44 / 4] = 0xD2U;
+    if (a7m4_pcie_iatu_unrolled) {
+        static const struct { uint16_t off; uint32_t val; } iatu_preload[] = {
+            {0x004, 0x80000000U}, {0x008, 0xDFFE0000U}, {0x010, 0xDFFEFFFFU},
+            {0x014, 0xDFFE0000U}, {0x110, 0x0000FFFFU},
+            {0x200, 0x00000004U}, {0x204, 0x80000000U}, {0x208, 0xDFFC0000U},
+            {0x210, 0xDFFCFFFFU}, {0x214, 0x01000000U},
+            {0x308, 0xD8000000U}, {0x310, 0xDFFFFFFFU}, {0x314, 0x00100000U},
+            {0x318, 0x00000008U},
+            {0x410, 0x0000FFFFU}, {0x510, 0x0000FFFFU}, {0x610, 0x0000FFFFU},
+            {0x710, 0x0000FFFFU}, {0x810, 0x0000FFFFU}, {0x910, 0x0000FFFFU},
+            {0xA10, 0x0000FFFFU}, {0xB10, 0x0000FFFFU}, {0xC10, 0x0000FFFFU},
+            {0xD10, 0x0000FFFFU}, {0xE10, 0x0000FFFFU}, {0xF10, 0x0000FFFFU},
+        };
+
+        a7m4_pcie_iatu = a6700_create_regs(sysmem, "a7m4-pcie-i-iatu", 0xF7300000ULL,
+                                           0x4000, false);
+        for (size_t i = 0; i < G_N_ELEMENTS(iatu_preload); i++) {
+            a7m4_pcie_iatu->r[iatu_preload[i].off >> 2] = iatu_preload[i].val;
+        }
+        error_printf("a7m4-pcie-ep: pcie-iatu-unrolled: unrolled iATU at "
+                     "0xF7300000 +0x4000, %u live words preloaded (AP-01)\n",
+                     (unsigned)G_N_ELEMENTS(iatu_preload));
+    }
+}
 
 static void a7m4_scu_read_hook(A6700Regs *s, hwaddr abs, uint32_t *v)
 {
@@ -489,6 +829,21 @@ static void sony_a7m4_set_dw_i2c_probe(Object *obj, bool value, Error **errp)
 {
     a7m4_dw_i2c_probe = value;
 }
+
+#define A7M4_DEFINE_BOOL_PROP(fname, var) \
+    static bool sony_a7m4_get_##fname(Object *obj, Error **errp) { return var; } \
+    static void sony_a7m4_set_##fname(Object *obj, bool value, Error **errp) { var = value; }
+
+A7M4_DEFINE_BOOL_PROP(pl330_abort_line, a7m4_pl330_abort_line)
+A7M4_DEFINE_BOOL_PROP(gpio_absent_fault, a7m4_gpio_absent_fault)
+A7M4_DEFINE_BOOL_PROP(scu_seed, a7m4_scu_seed)
+A7M4_DEFINE_BOOL_PROP(scu_size_2k, a7m4_scu_size_2k)
+A7M4_DEFINE_BOOL_PROP(gic_live_targets, a7m4_gic_live_targets)
+A7M4_DEFINE_BOOL_PROP(pcie_iatu_unrolled, a7m4_pcie_iatu_unrolled)
+A7M4_DEFINE_BOOL_PROP(pcie_rc_caps_live, a7m4_pcie_rc_caps_live)
+A7M4_DEFINE_BOOL_PROP(pcie_ep_caps_live, a7m4_pcie_ep_caps_live)
+A7M4_DEFINE_BOOL_PROP(pcie_phy_size_256k, a7m4_pcie_phy_size_256k)
+#undef A7M4_DEFINE_BOOL_PROP
 
 /*
  * a7m4 M4 AP pbl_tpu (with dw-i2c=on): av-cam polls ch 4 (0xF100F014) for the
@@ -2283,7 +2638,9 @@ static void a7m4_ap_init_peripherals(SonyA6700MachineState *ms,
         /* Default /PRSNT high (absent) until a CFexpress EP plugs into pcie-m0 */
         a7m4_cfx_update_prsnt(false);
         /* DTB scu@F1388000 spans 0x2000; map upper 4 KiB without touching a6700-scu vmstate */
-        a6700_create_regs(sysmem, "a7m4-scu-hi", A6700_SCU_BASE + 0x1000, 0x1000, false);
+        if (a7m4_scu_size_2k) {
+            a6700_create_regs(sysmem, "a7m4-scu-hi", A6700_SCU_BASE + 0x1000, 0x1000, false);
+        }
         /* AP pbl_tpu (0xF100B000, ch 4 = rear dial) is independent of I2C */
         a7m4_ap_tpu = a6700_create_regs(sysmem, "a7m4-tpu", 0xF100B000ULL,
                                         6 * 0x1000, false);
@@ -2403,9 +2760,56 @@ static void sony_a7m4_machine_class_init(ObjectClass *oc, const void *data)
     MachineClass *mc = MACHINE_CLASS(oc);
 
     mc->desc = "Sony ILCE-7M4 / A7 IV (CXD90057) AP machine (sony-a6700 subtype)";
+    mc->default_cpus = 4;
     mc->default_ram_id = "a7m4.ram";
     /* kemco limits the kernel to mem=4G; the DTB declares 8 GiB at 0x4_0000_0000. */
     mc->default_ram_size = 4 * GiB;
+
+    object_class_property_add_bool(oc, "pl330-abort-line", sony_a7m4_get_pl330_abort_line,
+                                   sony_a7m4_set_pl330_abort_line);
+    object_class_property_set_description(oc, "pl330-abort-line",
+                                          "[model] AP-04: route PL330 abort IRQs to dedicated SPI "
+                                          "0x70/0x91 (INTID 144/177; default: on)");
+    object_class_property_add_bool(oc, "gpio-absent-fault", sony_a7m4_get_gpio_absent_fault,
+                                   sony_a7m4_set_gpio_absent_fault);
+    object_class_property_set_description(oc, "gpio-absent-fault",
+                                          "[model] AP-03: absent CXD90057 GPIO ports 9/14/15/16 "
+                                          "refuse access as bus errors (default: on)");
+    object_class_property_add_bool(oc, "scu-seed", sony_a7m4_get_scu_seed,
+                                   sony_a7m4_set_scu_seed);
+    object_class_property_set_description(oc, "scu-seed",
+                                          "[model] AP-02: seed 91 live CXD90057 SCU words below "
+                                          "+0x1000 excluding BOOTMODE (default: on)");
+    object_class_property_add_bool(oc, "scu-size-2k", sony_a7m4_get_scu_size_2k,
+                                   sony_a7m4_set_scu_size_2k);
+    object_class_property_set_description(oc, "scu-size-2k",
+                                          "[model] AP-02: decode full 0x2000 DTB SCU window at "
+                                          "0xF1388000 (default: on)");
+    object_class_property_add_bool(oc, "gic-live-targets", sony_a7m4_get_gic_live_targets,
+                                   sony_a7m4_set_gic_live_targets);
+    object_class_property_set_description(oc, "gic-live-targets",
+                                          "[model] AP-05: route SPIs across CPUs 0..3 per live "
+                                          "CXD90057 GICD ITARGETSR (default: on)");
+    object_class_property_add_bool(oc, "pcie-iatu-unrolled", sony_a7m4_get_pcie_iatu_unrolled,
+                                   sony_a7m4_set_pcie_iatu_unrolled);
+    object_class_property_set_description(oc, "pcie-iatu-unrolled",
+                                          "[model] AP-01: pcie_i unrolled iATU at 0xF7300000+0x4000 "
+                                          "and DBI +0x900..0xFFF live read override (default: on)");
+    object_class_property_add_bool(oc, "pcie-rc-caps-live", sony_a7m4_get_pcie_rc_caps_live,
+                                   sony_a7m4_set_pcie_rc_caps_live);
+    object_class_property_set_description(oc, "pcie-rc-caps-live",
+                                          "[model] AP-07: live pcie_i RC cap chain and 8 GT/s x4 "
+                                          "link capabilities in DBI (default: on)");
+    object_class_property_add_bool(oc, "pcie-ep-caps-live", sony_a7m4_get_pcie_ep_caps_live,
+                                   sony_a7m4_set_pcie_ep_caps_live);
+    object_class_property_set_description(oc, "pcie-ep-caps-live",
+                                          "[model] AP-08: live pcie_i EP cap chain (PCIe cap at "
+                                          "0x70, LNKCTL2 at 0xA0, x4 link; default: on)");
+    object_class_property_add_bool(oc, "pcie-phy-size-256k", sony_a7m4_get_pcie_phy_size_256k,
+                                   sony_a7m4_set_pcie_phy_size_256k);
+    object_class_property_set_description(oc, "pcie-phy-size-256k",
+                                          "[model] AP-15: map pcie_i PHY window at 0xF11E0000 "
+                                          "with live 0x40000 size (default: on)");
 
     object_class_property_add_str(oc, "key", sony_a7m4_get_key, sony_a7m4_set_key);
     object_class_property_set_description(oc, "key",
@@ -2456,6 +2860,15 @@ static void sony_a7m4_machine_class_init(ObjectClass *oc, const void *data)
 static void sony_a7m4_machine_instance_init(Object *obj)
 {
     a7m4_ap_machine = true;
+    a7m4_pl330_abort_line = true;
+    a7m4_gpio_absent_fault = true;
+    a7m4_scu_seed = true;
+    a7m4_scu_size_2k = true;
+    a7m4_gic_live_targets = true;
+    a7m4_pcie_iatu_unrolled = true;
+    a7m4_pcie_rc_caps_live = true;
+    a7m4_pcie_ep_caps_live = true;
+    a7m4_pcie_phy_size_256k = true;
 }
 
 static const TypeInfo sony_a7m4_machine_type = {
